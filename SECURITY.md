@@ -6,10 +6,11 @@ Please report security problems privately: [open a private report](https://githu
 
 Examples of what to report:
 
-- Seeing or changing the records of a house without its link or a roommate's code
+- Seeing or changing the records of a house without a roommate's code or an invitation
 - Finding out who gave an anonymous rating or vote
 - Running a script in someone else's browser through a name, a note or an imported file
+- Getting a self-hosted machine to install something that isn't one of our releases
 
-These are known and by design: anyone with a house link can read that house's records, and whoever runs the site can see everything in its database.
+These are known and by design: anyone with a house link can see the house's name and how many people live there, and whoever runs the site can see everything in its database.
 
 Fixes go into the newest version only.

@@ -8,3 +8,7 @@ PORT=80
 # 相簿每人最多幾張照片。
 # Photos each person can keep in the album.
 PHOTOS_PER_PERSON=50
+
+# 自動更新。1 = 半夜自動換成新版，換了跑不起來會自己換回去；0 = 不要自動更新。
+# Automatic updates. 1 = install new versions at night, and go back if one doesn't run. 0 = off.
+AUTO_UPDATE=1

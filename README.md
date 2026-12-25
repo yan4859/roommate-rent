@@ -35,7 +35,7 @@ It also handles cooking and dishes, messes someone left behind, days away, overn
 |---|---|---|
 | [Trial site](https://roommate-rent-trial.roommate-rent.workers.dev/) | Looking around | Nothing. Homes nobody opens for 60 days are deleted |
 | [Cloudflare](#deploy-your-own) | Most homes | One roommate with free GitHub and Cloudflare accounts |
-| [Raspberry Pi or Linux](selfhost/README.md) | Keeping your data at home | A 64-bit machine that stays on |
+| [Raspberry Pi or Linux](selfhost/README.md) | Keeping your data at home | A 64-bit Raspberry Pi and a card, or a Linux machine that stays on |
 | [Any computer](selfhost/README.md#run-it-by-hand) | Trying it on your own machine | Node.js 24 or later |
 
 You can move between them at any time: **Settings → Export data**, then import the file in the new place.

@@ -7,17 +7,21 @@
 # What it does:
 #   1. If Node.js 24+ is missing, downloads the official build from nodejs.org, checks its SHA-256 and puts it in
 #      /opt/roommate-rent/node. The system's own Node is left alone.
-#   2. Copies the app to /opt/roommate-rent/app. Data lives in /var/lib/roommate-rent and is never touched by a re-run.
+#   2. Copies the app to /opt/roommate-rent/app. Data lives in /var/lib/roommate-rent. If a new version doesn't run, both the
+#      app and the data go back to how they were.
 #   3. Creates a no-login user "roommate-rent" and a systemd service: restarts 3 seconds after a crash, starts at boot.
 #   4. Writes settings to /etc/roommate-rent.env (kept if it exists). Backs up daily to /var/lib/roommate-rent/backups, 7 kept.
+#   5. Adds a nightly check for new versions. It does nothing until you set AUTO_UPDATE=1 in the settings (see update.mts).
 # 會做的事：
 #   1. 沒有 Node.js 24 以上，就從 nodejs.org 下載官方版、核對 SHA-256，放在 /opt/roommate-rent/node（不動系統的 Node）
-#   2. 程式複製到 /opt/roommate-rent/app；資料放 /var/lib/roommate-rent（重跑不會動資料）
+#   2. 程式複製到 /opt/roommate-rent/app；資料放 /var/lib/roommate-rent。新版跑不起來時，程式和資料都換回原本的樣子
 #   3. 建一個沒有登入權限的使用者 roommate-rent 來跑，交給 systemd：當掉 3 秒後自動重開、開機自動啟動
 #   4. 設定寫在 /etc/roommate-rent.env（已經有就不覆蓋），每天自動備份到 /var/lib/roommate-rent/backups，留 7 份
+#   5. 每天凌晨檢查新版；設定裡 AUTO_UPDATE=1 才會真的更新（見 update.mts）
 #
 # Remove／移除：
-#   sudo systemctl disable --now roommate-rent && sudo rm -rf /opt/roommate-rent /etc/systemd/system/roommate-rent.service
+#   sudo systemctl disable --now roommate-rent roommate-rent-update.timer
+#   sudo rm -rf /opt/roommate-rent /etc/systemd/system/roommate-rent.service /etc/systemd/system/roommate-rent-update.*
 #   Your data stays in /var/lib/roommate-rent.／資料留在 /var/lib/roommate-rent，要不要刪自己決定。
 #
 # Messages follow the system language; force one with RR_LANG=en or RR_LANG=zh.／訊息跟著系統語言，也可以用 RR_LANG 指定。
@@ -46,6 +50,8 @@ for c in curl tar sha256sum; do command -v "$c" >/dev/null || die "$(m "$c is mi
 # ---------------------------------------------------------------- 1. Node.js
 NODE="$PREFIX/node/bin/node"
 have_major() { "$1" -p 'process.versions.node.split(".")[0]' 2>/dev/null || echo 0; }
+# 1.0.0 以前的裝法：node 是資料夾，不是連結
+if [ -x "$NODE" ] && [ ! -L "$PREFIX/node" ]; then DIR="node-$("$NODE" -v)"; mv "$PREFIX/node" "$PREFIX/$DIR"; ln -s "$DIR" "$PREFIX/node"; fi
 if [ -x "$NODE" ] && [ "$(have_major "$NODE")" -ge "$NODE_MAJOR" ]; then
   say "$(m "Node.js is already here: $("$NODE" -v)" "Node.js 已經有了：$("$NODE" -v)")"
 else
@@ -63,22 +69,18 @@ else
   if [ -t 2 ]; then curl -fSL --progress-bar "$BASE/$FILE" -o "$TMP/$FILE"; else curl -fsSL "$BASE/$FILE" -o "$TMP/$FILE"; fi
   (cd "$TMP" && grep " $FILE\$" SHASUMS256.txt | sha256sum -c --quiet -) || die "$(m "The download's SHA-256 doesn't match. Nothing was installed" "下載的檔案 SHA-256 對不上，沒有安裝")"
   mkdir -p "$PREFIX"
-  rm -rf "$PREFIX/node.new" && mkdir "$PREFIX/node.new"
+  # node 是連結，指著 node-v24.x.y；之後自動更新換版時改指到新的
+  DIR="$(sed -E 's/-linux-.*//' <<<"$FILE")"
+  rm -rf "${PREFIX:?}/node.new" "${PREFIX:?}/${DIR:?}" && mkdir "$PREFIX/node.new"
   tar -xJf "$TMP/$FILE" -C "$PREFIX/node.new" --strip-components=1
-  rm -rf "$PREFIX/node" && mv "$PREFIX/node.new" "$PREFIX/node"
+  chown -R root:root "$PREFIX/node.new"
+  mv "$PREFIX/node.new" "$PREFIX/$DIR"
+  [ -L "$PREFIX/node" ] || rm -rf "${PREFIX:?}/node"
+  ln -sfn "$DIR" "$PREFIX/node"
   say "$(m "Node.js installed: $("$NODE" -v)" "Node.js 裝好了：$("$NODE" -v)")"
 fi
 
-# ---------------------------------------------------------------- 2. 程式和使用者
-say "$(m "Copying the app to $PREFIX/app" "複製程式到 $PREFIX/app")"
-mkdir -p "$PREFIX"
-rm -rf "$PREFIX/app.new" && mkdir "$PREFIX/app.new"
-cp -R "$SRC/src" "$SRC/selfhost" "$SRC/public" "$SRC/migrations" "$SRC/package.json" "$PREFIX/app.new/"
-[ -f "$SRC/LICENSE" ] && cp "$SRC/LICENSE" "$PREFIX/app.new/"
-rm -rf "$PREFIX/app.old"; [ -d "$PREFIX/app" ] && mv "$PREFIX/app" "$PREFIX/app.old"
-mv "$PREFIX/app.new" "$PREFIX/app"
-chown -R root:root "$PREFIX"
-
+# ---------------------------------------------------------------- 2. 使用者和設定
 id "$SVC_USER" >/dev/null 2>&1 || useradd --system --no-create-home --home-dir "$DATA_DIR" --shell /usr/sbin/nologin "$SVC_USER"
 mkdir -p "$DATA_DIR/backups"
 chown -R "$SVC_USER:$SVC_USER" "$DATA_DIR"
@@ -99,13 +101,19 @@ PHOTOS_PER_PERSON=50
 PHOTOS=on
 # Set to 1 behind Caddy, nginx, Tailscale serve or Cloudflare Tunnel／前面有這些時改成 1
 TRUST_PROXY=0
+# 1 = install new versions by itself at night／1 = 半夜自動換成新版
+AUTO_UPDATE=${AUTO_UPDATE:-0}
 EOF
 else
   say "$(m "Keeping the existing settings: $ENV_FILE" "設定檔已經有了，不覆蓋：$ENV_FILE")"
 fi
 PORT="$(grep -E '^PORT=' "$ENV_FILE" | cut -d= -f2)"
 
-[ "${NO_SYSTEMD:-}" = 1 ] && { say "$(m "NO_SYSTEMD=1: app copied, no service created" "NO_SYSTEMD=1：只裝程式，不建立服務")"; exit 0; }
+# 換版的程式放在 app 外面：它用 root 跑，不能被自動更新換掉（見 update.mts）
+install -m 644 "$SRC/selfhost/update.mts" "$PREFIX/update.mts"
+put_app() { RR_LANG="${ZH:+zh}" "$NODE" "$PREFIX/update.mts" --install "$SRC" "$@"; }
+
+[ "${NO_SYSTEMD:-}" = 1 ] && { put_app --no-start; say "$(m "NO_SYSTEMD=1: app copied, no service created" "NO_SYSTEMD=1：只裝程式，不建立服務")"; exit 0; }
 
 # ---------------------------------------------------------------- 3. systemd
 if [ "${NO_START:-}" != 1 ] && ! systemctl is-active --quiet roommate-rent && command -v ss >/dev/null && ss -ltnH "sport = :$PORT" | grep -q .; then
@@ -143,29 +151,48 @@ ReadWritePaths=$DATA_DIR
 [Install]
 WantedBy=multi-user.target
 EOF
+cat > "${UNIT%.service}-update.service" <<EOF
+[Unit]
+Description=Roommate Rent: install a new version（換成新版）
+After=network.target roommate-rent.service
+
+[Service]
+Type=oneshot
+ExecStart=$NODE $PREFIX/update.mts
+# 下載和解壓縮時不要拖慢正在用的人
+Nice=10
+IOSchedulingClass=idle
+PrivateTmp=yes
+ProtectHome=yes
+EOF
+cat > "${UNIT%.service}-update.timer" <<EOF
+[Unit]
+Description=Roommate Rent: look for a new version every night（每天凌晨檢查新版）
+
+[Timer]
+OnCalendar=*-*-* 04:17
+# 開機後也看一次：接完上次換到一半的，也照顧到晚上會關機的機器
+OnBootSec=3min
+
+[Install]
+WantedBy=timers.target
+EOF
 # 做映像檔時（NO_START=1）：只設定成開機自動啟動，不在做的那台機器上跑
-[ "${NO_START:-}" = 1 ] && { systemctl enable roommate-rent >/dev/null; say "$(m "NO_START=1: ready, starts at first boot" "NO_START=1：設定好了，第一次開機時啟動")"; exit 0; }
+[ "${NO_START:-}" = 1 ] && { put_app --no-start; systemctl enable roommate-rent roommate-rent-update.timer >/dev/null; say "$(m "NO_START=1: ready, starts at first boot" "NO_START=1：設定好了，第一次開機時啟動")"; exit 0; }
 systemctl daemon-reload
 systemctl enable roommate-rent >/dev/null
-systemctl restart roommate-rent
 
-say "$(m "Checking that it runs" "確認有在跑")"
-for i in $(seq 1 20); do
-  if curl -fsS "http://127.0.0.1:$PORT/api/usage" >/dev/null 2>&1; then
-    IP="$(hostname -I 2>/dev/null | awk '{print $1}')"
-    [ -n "$IP" ] || IP="$(m "THIS-MACHINE-IP" "這台機器的IP")"
-    say "$(m "Done! On a phone on the same Wi-Fi, open: http://$IP:$PORT" "好了！同一個 Wi-Fi 的手機打開：http://$IP:$PORT")"
-    echo "$(m "   Everyone should always use this same address. To a phone, another address is another site and needs a new login." "   全家請固定用同一個網址打開（換網址，手機會當成另一個網站，要重新登入）。")"
-    echo "$(m "   Logs: journalctl -u roommate-rent -f" "   看紀錄：journalctl -u roommate-rent -f")"
-    rm -rf "$PREFIX/app.old"
-    exit 0
+say "$(m "Starting it and checking that it runs" "啟動，確認有在跑")"
+if ! put_app; then
+  journalctl -u roommate-rent -n 30 --no-pager || true
+  if systemctl is-active --quiet roommate-rent && curl -fsS "http://127.0.0.1:$PORT/api/usage" >/dev/null 2>&1; then
+    die "$(m "The new version didn't run, so the previous one is back. The last 30 log lines are above" "新版跑不起來，已經換回原本的版本。上面是最後 30 行紀錄")"
   fi
-  sleep 1
-done
-journalctl -u roommate-rent -n 30 --no-pager || true
-if [ -d "$PREFIX/app.old" ]; then
-  say "$(m "The new version didn't start. Going back to the previous one" "新版沒有跑起來，換回舊版")"
-  rm -rf "$PREFIX/app" && mv "$PREFIX/app.old" "$PREFIX/app"
-  systemctl restart roommate-rent
+  die "$(m "The service didn't start. The last 30 log lines are above" "服務沒有跑起來，上面是最後 30 行紀錄")"
 fi
-die "$(m "The service didn't start. The last 30 log lines are above" "服務沒有跑起來，上面是最後 30 行紀錄")"
+systemctl enable --now roommate-rent-update.timer >/dev/null
+IP="$(hostname -I 2>/dev/null | awk '{print $1}')"
+[ -n "$IP" ] || IP="$(m "THIS-MACHINE-IP" "這台機器的IP")"
+say "$(m "Done! On a phone on the same Wi-Fi, open: http://$IP:$PORT" "好了！同一個 Wi-Fi 的手機打開：http://$IP:$PORT")"
+echo "$(m "   Everyone should always use this same address. To a phone, another address is another site and needs a new login." "   全家請固定用同一個網址打開（換網址，手機會當成另一個網站，要重新登入）。")"
+echo "$(m "   Logs: journalctl -u roommate-rent -f" "   看紀錄：journalctl -u roommate-rent -f")"

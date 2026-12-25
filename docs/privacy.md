@@ -37,6 +37,7 @@ Your phone's browser also keeps your login and a few display settings. The site 
 - The page loads a font from Google Fonts, so Google sees the network address of anyone who opens it.
 - If the site runs on Cloudflare, traffic goes through Cloudflare, and its request logs are visible to the owner of that Cloudflare account.
 - If you turn on phone notifications, they pass through servers run by Apple, Google or Mozilla. They're encrypted, and only say what happened, never an amount.
+- A Raspberry Pi or Linux machine with automatic updates on asks GitHub and nodejs.org for new versions every night. It sends nothing about your home.
 - Nothing else is sent to anyone.
 
 ## Deleting your data

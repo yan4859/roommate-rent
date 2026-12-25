@@ -4,7 +4,19 @@
 
 跟 Cloudflare 版是同一份程式，只是資料存在你自己機器上的一個檔案裡。手機只要連得到這台機器就能用。
 
-## 樹莓派／Linux（建議）
+## 樹莓派：寫好一張卡，插上就能用
+
+不用打指令。需要：64 位元的樹莓派（3、4、5 或 Zero 2 W）、8 GB 以上的 microSD 記憶卡、一台用來寫卡的電腦。**卡裡原本的東西會全部清掉。**
+
+1. 安裝 [Raspberry Pi Imager](https://www.raspberrypi.com/software/)。
+2. 下載 [roommate-rent.rpi-imager-manifest](https://github.com/yan4859/roommate-rent/releases/latest/download/roommate-rent.rpi-imager-manifest)，按兩下。Imager 會打開，系統只列出合租帳本。
+3. 選你的樹莓派和記憶卡，照畫面填 Wi-Fi 和時區，寫入。
+4. 卡插進樹莓派，接上電源，等大約三分鐘。
+5. 手機連同一個 Wi-Fi，打開 `http://roommate-rent.local`。打不開的話，把樹莓派接上螢幕，畫面上有另一個數字的網址。
+
+系統和合租帳本都會自己更新。要改設定，把卡插回電腦，打開 `roommate-rent/settings.txt`。從網路登入這台樹莓派的功能是關的，要用的話在 Imager 打開 SSH。
+
+## 已經在用的樹莓派或 Linux
 
 需要：64 位元的 Raspberry Pi OS 或 Debian／Ubuntu（Pi 4 1GB 就夠，伺服器約用 50–60MB 記憶體）。
 
@@ -27,8 +39,20 @@ sudo ./selfhost/install-linux.sh
 |---|---|
 | 看有沒有在跑 | `systemctl status roommate-rent` |
 | 看紀錄 | `journalctl -u roommate-rent -f` |
-| 更新 | `git pull && sudo ./selfhost/install-linux.sh`（新版跑不起來會自動換回舊版） |
+| 手動更新 | `git pull && sudo ./selfhost/install-linux.sh` |
+| 打開自動更新 | `/etc/roommate-rent.env` 裡設 `AUTO_UPDATE=1` |
+| 看上次更新做了什麼 | `journalctl -u roommate-rent-update` |
 | 從備份還原 | `sudo systemctl stop roommate-rent`，把備份檔複製成 `roommate-rent.sqlite`（刪掉旁邊的 `-wal`、`-shm`），再 `start` |
+
+### 更新
+
+打開自動更新之後（寫好的卡預設就是開的），每天凌晨和每次開機幾分鐘後，會檢查有沒有新版。
+
+- 新版發行滿兩天才換；大版本（例如 1 變 2）不會自己換。
+- 換之前先核對下載檔的 SHA-256，再存一份資料。
+- 新版跑不起來，程式和資料會一起換回原本的樣子，那一版以後不再試。換到一半停電，下次開機會接著處理。手動更新也一樣。
+- Node.js 的安全更新也是這樣換。
+- 程式會整個換掉，你在 `/opt/roommate-rent/app` 裡改過的檔案會不見。想跑自己改的版本，就不要打開自動更新。
 
 ### 穩定的重點
 

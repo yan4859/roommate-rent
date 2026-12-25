@@ -10,8 +10,26 @@ jobs:
   test:
     uses: ./.github/workflows/test.yml
 
+  # Machines at home update themselves to this release. Make sure the newest published one can get here.
+  upgrade:
+    if: github.repository == 'yan4859/roommate-rent'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - name: Update from the previous release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          major="${GITHUB_REF_NAME%%.*}"
+          old=$(gh release list --exclude-drafts --exclude-pre-releases --limit 100 --json tagName --jq '.[].tagName' | grep "^$major\." | sort -V | tail -1 || true)
+          if [ -z "$old" ]; then echo "First release of $major, nothing to update from" >> "$GITHUB_STEP_SUMMARY"; exit 0; fi
+          mkdir "$RUNNER_TEMP/old"
+          gh api "repos/$GITHUB_REPOSITORY/tarball/$old" | tar -xz -C "$RUNNER_TEMP/old" --strip-components=1
+          sudo ./test/install.sh "$RUNNER_TEMP/old"
+
   release:
-    needs: test
+    needs: [test, upgrade]
     if: github.repository == 'yan4859/roommate-rent'
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 60
@@ -26,6 +44,7 @@ jobs:
           sudo apt-get update -q
           sudo apt-get install -yq jq xz-utils parted e2fsprogs
           sudo ./selfhost/pi-image/build.sh "$GITHUB_REF_NAME" out
+          (cd out && sha256sum -c SHA256SUMS && ls -l)
       - name: Prepare a draft release
         env:
           GH_TOKEN: ${{ github.token }}

@@ -37,6 +37,7 @@
 - 網頁的字型是從 Google Fonts 載入的，所以 Google 看得到打開網頁的人的網路位址。
 - 架在 Cloudflare 上的話，連線會經過 Cloudflare，那個 Cloudflare 帳號的主人看得到連線紀錄。
 - 你打開手機通知的話，通知會經過 Apple、Google 或 Mozilla 的伺服器。內容有加密，也只寫有什麼事，不寫金額。
+- 自己架、又打開自動更新的機器，每天會去 GitHub 和 nodejs.org 問有沒有新版，不會送出你們家的任何資料。
 - 除此之外，不會傳給任何人。
 
 ## 刪除資料

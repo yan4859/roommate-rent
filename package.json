@@ -15,7 +15,7 @@
   "type": "module",
   "scripts": {
     "dev": "wrangler dev",
-    "test": "node test/ledger.ts && node test/trade.ts && node test/run.ts && BACKEND=node node test/run.ts",
+    "test": "node test/ledger.ts && node test/trade.ts && node test/run.ts && BACKEND=node node test/run.ts && node test/update.ts",
     "test:year": "node test/year.ts",
     "start": "node selfhost/server.ts",
     "deploy": "wrangler d1 migrations apply DB --remote && wrangler deploy",

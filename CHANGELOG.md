@@ -12,3 +12,4 @@ First public release.
 - Mess reports, days away, overnight guests, notice periods and final statements.
 - One-tap demo home. Traditional Chinese and English.
 - Runs on Cloudflare's free plan, on a Raspberry Pi, or on any computer with Node.js 24.
+- A ready-made Raspberry Pi card that updates itself, and goes back if a new version doesn't run.

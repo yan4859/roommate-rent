@@ -23,6 +23,8 @@ jobs:
             run: node test/run.ts
           - name: Rules on self-hosted SQLite
             run: BACKEND=node node test/run.ts
+          - name: Automatic updates, broken versions and power cuts
+            run: node test/update.ts
           - name: Random homes, one year each
             run: node test/year.ts 30 $GITHUB_RUN_ID
     name: ${{ matrix.name }}
@@ -42,11 +44,5 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
-      - name: Install, then install again as an update
-        run: |
-          sudo ./selfhost/install-linux.sh
-          curl -fsS http://127.0.0.1:8787/ | grep -q og:title
-          code=$(curl -fsS -X POST -H 'content-type: application/json' -d '{"lang":"en"}' http://127.0.0.1:8787/api/demo | jq -r .token)
-          sudo RR_LANG=zh ./selfhost/install-linux.sh
-          curl -fsS "http://127.0.0.1:8787/api/h/$code/overview" | jq -e '.again or (.members | length == 4)'
-          sudo ls /var/lib/roommate-rent/backups | grep -q sqlite
+      - name: Install, update by itself, and go back from a broken version
+        run: sudo ./test/install.sh

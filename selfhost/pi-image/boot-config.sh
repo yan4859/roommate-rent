@@ -13,6 +13,9 @@ if [ -n "$port" ] && [ "${#port}" -le 5 ] && [ "$port" -ge 1 ] && [ "$port" -le 
 photos="$(value PHOTOS_PER_PERSON)"
 if [ -n "$photos" ] && [ "${#photos}" -le 3 ] && [ "$photos" -le 500 ]; then put PHOTOS_PER_PERSON "$photos"; fi
 
+auto="$(value AUTO_UPDATE)"
+case "$auto" in 0|1) put AUTO_UPDATE "$auto" ;; esac
+
 port="$(sed -n 's/^PORT=//p' "$ENV")"
 suffix=""; [ "$port" = 80 ] || suffix=":$port"
 mkdir -p "$(dirname "$ISSUE")"

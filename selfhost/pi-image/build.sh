@@ -11,6 +11,7 @@
 # 產出：
 #   roommate-rent-<版本>-pi-arm64.img.xz       映像檔
 #   roommate-rent.rpi-imager-manifest          雙擊就用 Raspberry Pi Imager 打開
+#   roommate-rent-<版本>.tar.gz                程式本身：已經裝好的機器自動更新時抓這個
 #   SHA256SUMS
 set -euo pipefail
 
@@ -65,10 +66,11 @@ cp "$WORK/resolv.host" "$ROOT/etc/resolv.conf"
 
 echo "== Install Roommate Rent"
 mkdir -p "$ROOT/tmp/rr"
-cp -R "$SRC/src" "$SRC/selfhost" "$SRC/public" "$SRC/migrations" "$SRC/package.json" "$ROOT/tmp/rr/"
-[ -f "$SRC/LICENSE" ] && cp "$SRC/LICENSE" "$ROOT/tmp/rr/"
-chroot "$ROOT" env PORT=80 NO_START=1 /tmp/rr/selfhost/install-linux.sh
-echo "$VERSION" > "$ROOT/opt/roommate-rent/VERSION"
+"$SRC/selfhost/pack.sh" "$OUT"
+APP="roommate-rent-${VERSION#v}.tar.gz"
+[ -f "$OUT/$APP" ] || die "package.json has another version than $VERSION"
+tar -xzf "$OUT/$APP" -C "$ROOT/tmp/rr"
+chroot "$ROOT" env PORT=80 AUTO_UPDATE=1 NO_START=1 /tmp/rr/selfhost/install-linux.sh
 
 # 開機時先讀記憶卡上的設定檔，再啟動
 install -m 755 "$HERE/boot-config.sh" "$ROOT/opt/roommate-rent/boot-config.sh"
@@ -104,6 +106,7 @@ mkdir -p "$ROOT/etc/systemd/system-preset"
   echo "disable *"
 } > "$ROOT/etc/systemd/system-preset/00-roommate-rent.preset"
 grep -q '^enable roommate-rent.service$' "$ROOT/etc/systemd/system-preset/00-roommate-rent.preset"
+grep -q '^enable roommate-rent-update.timer$' "$ROOT/etc/systemd/system-preset/00-roommate-rent.preset"
 grep -q '^enable NetworkManager.service$' "$ROOT/etc/systemd/system-preset/00-roommate-rent.preset"
 
 echo "== Finish"
@@ -127,5 +130,5 @@ jq --arg url "${IMAGE_URL:-$REPO_URL/releases/download/$VERSION/$IMG.xz}" --arg 
     os_list: [ { name: ("合租帳本 Roommate Rent " + $v), description: "插上電就能用的合租帳本 · Shared-rent ledger, ready to run",
       icon: $icon, website: $site, url: $url, extract_size: $size, extract_sha256: $sha, image_download_size: $xz,
       release_date: $date, init_format: $e.init_format, devices: $e.devices } ] }' "$WORK/os.json" > "$OUT/roommate-rent.rpi-imager-manifest"
-(cd "$OUT" && sha256sum "$IMG.xz" roommate-rent.rpi-imager-manifest > SHA256SUMS)
+(cd "$OUT" && sha256sum "$IMG.xz" roommate-rent.rpi-imager-manifest "$APP" > SHA256SUMS)
 echo "✓ Done: $OUT ($((XZ / 1000000)) MB compressed)"

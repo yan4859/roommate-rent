@@ -4,7 +4,19 @@
 
 This is the same app as the Cloudflare version, but the data lives in one file on your own machine. Any phone that can reach the machine can use it.
 
-## Raspberry Pi or Linux
+## Raspberry Pi, with a ready-made card
+
+No commands to type. You need a 64-bit Raspberry Pi (3, 4, 5 or Zero 2 W), a microSD card of 8 GB or more, and a computer to write it. **Everything on the card is erased.**
+
+1. Install [Raspberry Pi Imager](https://www.raspberrypi.com/software/).
+2. Download [roommate-rent.rpi-imager-manifest](https://github.com/yan4859/roommate-rent/releases/latest/download/roommate-rent.rpi-imager-manifest) and double-click it. Imager opens with Roommate Rent as the only system to pick.
+3. Pick your Pi and the card. When Imager asks, fill in your Wi-Fi and time zone, then write the card.
+4. Put the card in the Pi, plug in the power, and wait about three minutes.
+5. On a phone on the same Wi-Fi, open `http://roommate-rent.local`. If that doesn't open, connect a screen to the Pi. It shows a second address made of numbers.
+
+The card updates itself, both the system and Roommate Rent. To change settings, put the card in a computer and open `roommate-rent/settings.txt`. Logging in to the Pi from the network is off unless you turn on SSH in Imager.
+
+## Raspberry Pi or Linux you already use
 
 You need 64-bit Raspberry Pi OS, Debian or Ubuntu. A Raspberry Pi 4 with 1 GB of memory is plenty; the server uses about 60 MB.
 
@@ -27,8 +39,20 @@ What the installer does:
 |---|---|
 | See if it's running | `systemctl status roommate-rent` |
 | Read the log | `journalctl -u roommate-rent -f` |
-| Update | `git pull && sudo ./selfhost/install-linux.sh` (goes back to the old version if the new one doesn't start) |
+| Update by hand | `git pull && sudo ./selfhost/install-linux.sh` |
+| Turn on automatic updates | Set `AUTO_UPDATE=1` in `/etc/roommate-rent.env` |
+| See what the last update did | `journalctl -u roommate-rent-update` |
 | Restore a backup | `sudo systemctl stop roommate-rent`, copy the backup over `roommate-rent.sqlite`, delete the `-wal` and `-shm` files next to it, then `sudo systemctl start roommate-rent` |
+
+### Updates
+
+With automatic updates on (they are on the ready-made card), the machine looks for a new version every night and a few minutes after it starts.
+
+- It waits until a version has been out for two days, and never moves to a new major version, such as from 1 to 2, by itself.
+- Before changing anything it checks the download's SHA-256 and sets a copy of your data aside.
+- If the new version doesn't run, both the app and your data go back to how they were, and that version isn't tried again. A power cut in the middle is sorted out at the next start. Updating by hand works the same way.
+- Node.js gets its security updates the same way.
+- The app is replaced, so changes you made to files in `/opt/roommate-rent/app` are lost. Leave automatic updates off if you run your own version.
 
 ### Keeping it reliable
 

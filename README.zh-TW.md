@@ -35,7 +35,7 @@
 |---|---|---|
 | [試用站](https://roommate-rent-trial.roommate-rent.workers.dev/) | 先玩玩看 | 什麼都不用。60 天沒人打開的家會被刪除 |
 | [Cloudflare](#自己部署一份) | 大多數的家 | 其中一位室友有 GitHub 和 Cloudflare 帳號，都免費 |
-| [樹莓派或 Linux](selfhost/README.zh-TW.md) | 想把資料放在家裡 | 一台一直開著的 64 位元機器 |
+| [樹莓派或 Linux](selfhost/README.zh-TW.md) | 想把資料放在家裡 | 64 位元的樹莓派和一張記憶卡，或一台一直開著的 Linux 機器 |
 | [自己的電腦](selfhost/README.zh-TW.md#手動執行) | 在自己的電腦上試 | Node.js 24 以上 |
 
 隨時可以換：在**設定 → 匯出資料**存成檔案，到新的地方匯入。
