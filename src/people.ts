@@ -50,8 +50,11 @@ export async function setAbsence(db: Db, h: HouseRow, me: Me, body: any, now: nu
     const doneDays = new Set(dd.map((x) => dayOf(h.tz, x.done_at)));
     const clash = days.find((d) => doneDays.has(d));
     if (clash) fail(51205, `${clash} 你有登記做家事，不能同一天登記不在家`);
-    await db.run(`INSERT INTO absence (member_id, day, kind, created_at) SELECT ?, value, 'away', ? FROM json_each(?) WHERE 1
+    const put = await db.run(`INSERT INTO absence (member_id, day, kind, created_at) SELECT ?, value, 'away', ? FROM json_each(?) WHERE 1
       ON CONFLICT (member_id, day) DO NOTHING`, me.member_id, now, JSON.stringify(days));
+    // 事後才補的要讓大家知道：他該做的份會變少，別人的會變多
+    const past = days.filter((d) => d < today).sort();
+    if (past.length && put.meta.changes) await note(db, h.house_id, "away", now, { by: me.member_id, data: { from: past[0], until: past.at(-1), n: past.length } }).run();
   } else {
     await db.run(`DELETE FROM absence WHERE member_id = ? AND kind = 'away' AND day IN (SELECT value FROM json_each(?))`, me.member_id, JSON.stringify(days));
   }

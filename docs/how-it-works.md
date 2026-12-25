@@ -59,11 +59,11 @@ Both use the same scale: one point is about 10 minutes of ordinary work.
 
 **Your share.** Each day's points are split among the people who were home that day:
 
-- If you're away all day you count as 0.1 of a person (adjustable). It isn't zero because your things are still there.
+- If you're away all day you count as 0.1 of a person (adjustable). It isn't zero because your things are still there. Everyone gets a notice when a past day is added later.
 - An overnight guest counts as one more person, added to the host. With four roommates and one guest of Ann's, Ann is responsible for two fifths that day and the others for one fifth each.
 - This changes chores only. When you're away your room is still yours, so your rent stays the same.
 
-**Quality.** For 48 hours after a chore is logged, roommates can rate it anonymously. The median counts, and no ratings means full points. Points lost to a low rating go to whoever does the chore next.
+**Quality.** For 48 hours after a chore is logged, roommates can rate it anonymously. The median counts, and no ratings means full points. Points lost to a low rating go to whoever does the chore next. The same person can redo it to earn them back, but only if a roommate rates it.
 
 **Late entries and undo.** You can log something you did a few days ago, and undo a wrong entry. Once the period is settled, neither is possible.
 

@@ -11,5 +11,5 @@ First public release.
 - Things you do for people: sliders, counteroffers and votes.
 - Mess reports, days away, overnight guests, notice periods and final statements.
 - One-tap demo home. Traditional Chinese and English.
-- Runs on Cloudflare's free plan, on a Raspberry Pi, or on any computer with Node.js 24.
-- A ready-made Raspberry Pi card that updates itself, and goes back if a new version doesn't run.
+- Runs on Cloudflare's free plan, or on any computer with Node.js 24.
+- An installer for Linux with optional automatic updates that go back if a new version doesn't run.

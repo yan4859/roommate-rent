@@ -25,7 +25,7 @@ body:
       options:
         - Trial site｜試用站
         - My own copy on Cloudflare｜自己的 Cloudflare
-        - Raspberry Pi or Linux｜樹莓派或 Linux
+        - Linux
         - My own computer｜自己的電腦
     validations:
       required: true

@@ -24,8 +24,8 @@ export const revAt = (rs: RevRow[], d: string) => L.at(rs.map((r) => ({ ...r, fr
 
 export type Loaded = {
   /** first = 從哪天開始算（上次結算過的期結束那天；還沒結算過就是帳本開始那天 origin）；lots = 那之前還沒被拿走的分數 */
-  inp: L.Input; first: string; origin: string; lots?: L.Lots; prices: { start: string; price: number | null }[]; today: string; revs: RevRow[];
-  recs: { done_id: number; chore_type_id: number; member_id: number; day: string; status: string; settled_in: number | null; done_at: number; factor: number | null; withs: number[] }[];
+  inp: L.Input; first: string; origin: string; lots?: L.Lots; cuts: L.Cuts; prices: { start: string; price: number | null }[]; today: string; revs: RevRow[];
+  recs: { done_id: number; chore_type_id: number; member_id: number; day: string; status: string; settled_in: number | null; done_at: number; factor: number | null; undone: boolean; withs: number[] }[];
   chores: { chore_type_id: number; name: string; active_to_day: string | null; refunded_in: number | null }[];
   members: { member_id: number; name: string; move_in: string; move_out: string | null }[];
 };
@@ -60,11 +60,20 @@ export async function load(db: Db, h: HouseRow, now: number, known?: PeriodRow[]
     db.all<{ chore_type_id: number; from_day: string; full_points: number; interval_days: number; sharers: string }>(
       `SELECT r.chore_type_id, r.from_day, r.full_points, r.interval_days, r.sharers FROM chore_rev r
        JOIN chore_type c ON c.chore_type_id = r.chore_type_id WHERE c.house_id = ? ORDER BY r.chore_type_id, r.from_day`, hid),
-    db.all<{ done_id: number; chore_type_id: number; member_id: number; done_at: number; status: string; factor: number | null; settled_in: number | null; withs: string }>(
-      `SELECT d.done_id, d.chore_type_id, d.member_id, d.done_at, d.status, d.factor, d.settled_in,
+    db.all<{ done_id: number; chore_type_id: number; member_id: number; done_at: number; status: string; factor: number | null; settled_in: number | null; rated: number; undone: number; withs: string }>(
+      `SELECT d.done_id, d.chore_type_id, d.member_id, d.done_at, d.status, d.factor, d.settled_in, d.rated, d.undone_at IS NOT NULL AS undone,
          (SELECT json_group_array(w.member_id) FROM chore_done_with w WHERE w.done_id = d.done_id AND w.state = 'yes') AS withs FROM chore_done d
        JOIN chore_type c ON c.chore_type_id = d.chore_type_id WHERE c.house_id = ? AND c.kind = 'periodic'${kept ? " AND d.settled_in IS NULL" : ""} ORDER BY d.done_at, d.done_id`, hid),
   ]);
+
+  // 接著上次結算算的時候：以前的期裡，誰被扣過分（很少，有專用的索引）
+  const cuts: L.Cuts = new Map();
+  for (const x of kept ? await db.all<{ c: number; m: number; id: number; at: number }>(
+    `SELECT d.chore_type_id AS c, d.member_id AS m, d.done_id AS id, d.done_at AS at FROM chore_type t CROSS JOIN chore_done d ON d.chore_type_id = t.chore_type_id
+     WHERE t.house_id = ? AND t.kind = 'periodic' AND d.factor < 1 AND d.settled_in IS NOT NULL`, hid) : []) {
+    const k = `${x.c}|${x.m}`;
+    (cuts.get(k) ?? cuts.set(k, []).get(k)!).push({ id: x.id, day: dayOf(tz, x.at) });
+  }
 
   const roomMap: L.Input["rooms"] = new Map();
   for (const r of rooms) (roomMap.get(r.space_id) ?? roomMap.set(r.space_id, []).get(r.space_id)!).push({ from: r.from_day, rent: r.private_rent, outside: r.outside });
@@ -109,7 +118,7 @@ export async function load(db: Db, h: HouseRow, now: number, known?: PeriodRow[]
     if (dissolve && (to == null || to > dissolve)) to = dissolve;
     return { id: c.chore_type_id, from: f < first ? first : f, to, revs: revBy.get(c.chore_type_id) ?? [] };
   });
-  const lrecs = recs.map((r) => ({ ...r, withs: JSON.parse(r.withs) as number[], day: dayOf(tz, r.done_at) }));
+  const lrecs = recs.map((r) => ({ ...r, undone: !!r.undone, withs: JSON.parse(r.withs) as number[], day: dayOf(tz, r.done_at) }));
 
   const inp: L.Input = {
     rent: stop(rs.map((r) => ({ from: r.from_day, total: r.total_rent })), { from: dissolve ?? "", total: 0 }),
@@ -124,10 +133,10 @@ export async function load(db: Db, h: HouseRow, now: number, known?: PeriodRow[]
     absent, guests: gmap, usage,
     chores: lc,
     records: lrecs.filter((r) => r.day >= origin).map((r) => ({ id: r.done_id, chore: r.chore_type_id, member: r.member_id, day: r.day,
-      factor: r.status === "pending" ? null : r.status === "rejected" ? 0 : (r.factor ?? 1) })),
+      factor: r.status === "pending" ? null : r.status === "rejected" ? 0 : (r.factor ?? 1), rated: r.status !== "pending" && !!r.rated })),
   };
   return {
-    inp, first, origin, lots: kept ? L.unpackLots(kept) : undefined, today, revs: rs, recs: lrecs,
+    inp, first, origin, lots: kept ? L.unpackLots(kept) : undefined, cuts, today, revs: rs, recs: lrecs,
     prices: settled.filter((r) => r.start_day < first).map((r) => ({ start: r.start_day, price: r.price })),
     chores: periodic.map((c) => ({ chore_type_id: c.chore_type_id, name: c.name, active_to_day: lc.find((x) => x.id === c.chore_type_id)!.to, refunded_in: c.refunded_in })),
     members: members.map((m) => ({ member_id: m.member_id, name: m.name, move_in: m.move_in, move_out: m.move_out })),
@@ -142,7 +151,7 @@ export function periodList(ld: Loaded, until: string) {
 
 export type PeriodRow = { period_id: number; start_day: string; end_day: string; settled_at: number | null; fund_after: number | null; price: number | null; has_carry: number };
 
-export const ledgerOf = (ld: Loaded, until: string) => new L.Ledger(ld.inp, ld.first, until, ld.lots);
+export const ledgerOf = (ld: Loaded, until: string) => new L.Ledger(ld.inp, ld.first, until, ld.lots, ld.cuts);
 
 /** 某一天所在那一期的每分價；那期沒有價（只有一個人住）就用前一個有價的期 */
 export function priceFor(ld: Loaded, led: L.Ledger) {
@@ -213,6 +222,7 @@ async function settleOne(db: Db, h: HouseRow, ld: Loaded, p: L.Period, row: Peri
     for (const id of who) {
       done.set(id, (done.get(id) ?? 0) + v);
       donePts.set(id, (donePts.get(id) ?? 0) + pt);
+      if (r.undone) continue;   // 撤回的不列在帳單上
       (did.get(id) ?? did.set(id, []).get(id)!).push({ what: choreName.get(r.chore_type_id) ?? "", day: r.day, pts: +pt.toFixed(3), money: r2(v),
         n: who.length, f: r.status === "rejected" ? 0 : r.factor ?? 1 });
     }
@@ -254,14 +264,14 @@ async function settleOne(db: Db, h: HouseRow, ld: Loaded, p: L.Period, row: Peri
 
   // 這次結算後，基金裡還沒人拿的分數值多少（還沒人收的髒亂的錢也在裡面）
   const settledIds = new Set(ld.recs.filter((x) => x.settled_in != null || included.includes(x)).map((x) => x.done_id));
-  const settledLeft = led.replay((r) => settledIds.has(r.id)).left;
+  const { left: settledLeft, cuts } = led.replay((r) => settledIds.has(r.id));
   const gone = new Set([...refunded, ...ld.chores.filter((c) => c.refunded_in != null).map((c) => c.chore_type_id)]);
   const worth = Math.round(led.fund(settledLeft, p.end, gone)) + ms.fund;
   // 下一期從這裡接著算：還沒定案的紀錄會來拿到它那天為止的分數，那之後的日子要分開留
   const waitingFrom = new Map<number, string>();
   for (const r of ld.recs) if (!settledIds.has(r.done_id) && r.day < p.end)
     waitingFrom.set(r.chore_type_id, [waitingFrom.get(r.chore_type_id) ?? "9999", addDays(r.day, 1)].sort()[0]);
-  const carryLots = L.packLots(led.lots, settledLeft, p.end, (c) => waitingFrom.get(c) ?? p.end, gone);
+  const carryLots = L.packLots(led.lots, settledLeft, p.end, (c) => waitingFrom.get(c) ?? p.end, gone, cuts);
   const before = (await db.first<{ fund_after: number }>(`SELECT fund_after FROM period WHERE house_id = ? AND end_day <= ? AND fund_after IS NOT NULL
     ORDER BY end_day DESC LIMIT 1`, h.house_id, p.start))?.fund_after ?? 0;
 
@@ -433,8 +443,17 @@ export async function snapshot(db: Db, h: HouseRow, now: number, known?: PeriodR
   if (cur?.end_day === NEVER) cur = { ...cur, end_day: addDays(ld.today, 1) };   // 解散後都結束了：算到今天就好
   const end = cur?.end_day ?? addDays(ld.today, 1);
   const led = ledgerOf(ld, end > addDays(ld.today, 1) ? end : addDays(ld.today, 1));
-  const { claims, left } = led.replay();
+  const { claims, left, cuts, held } = led.replay();
   const tomorrow = addDays(ld.today, 1);
+  // 被扣過分的人現在再做一次，沒有人評的話只拿得到這麼多：家事 → 室友 → 分數和錢
+  const own = new Map<number, Record<number, { pts: number; money: number }>>();
+  for (const [k, v] of cuts) {
+    const day = v.map((x) => x.day).sort().at(-1)!;
+    const [chore, id] = k.split("|").map(Number), rem = left.get(chore);
+    if (!rem || ![...rem].some(([d, x]) => d <= day && x > 1e-9)) continue;
+    const w = led.waiting(new Map([[chore, new Map([...rem].filter(([d]) => d > day))]]), tomorrow).get(chore)!;
+    (own.get(chore) ?? own.set(chore, {}).get(chore)!)[id] = w;
+  }
 
   // 每件家事現在累積了多少分、值多少錢（還沒被拿走的）
   const accrued = led.waiting(left, tomorrow);
@@ -485,7 +504,7 @@ export async function snapshot(db: Db, h: HouseRow, now: number, known?: PeriodR
       due: cur ? Math.round([...led.base(cur.start_day, cur.end_day).values()].reduce((a, b) => a + b, 0)) : 0,
       period_rent: cur ? led.periodInfo.get(cur.start_day)?.rent ?? 0 : 0, period_points: cur ? led.periodInfo.get(cur.start_day)?.points ?? 0 : 0 },
     fund: Math.round(led.fund(left, tomorrow, new Set(ld.chores.filter((c) => c.refunded_in != null).map((c) => c.chore_type_id)))),
-    accrued, recPoints, live, bills, unpaid, history,
+    accrued, own, held, recPoints, live, bills, unpaid, history,
   };
 }
 

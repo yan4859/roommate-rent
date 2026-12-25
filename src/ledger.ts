@@ -59,7 +59,9 @@ export type Chore = {
   id: number; from: Day; to: Day | null;   // [from, to)
   revs: Rev<{ full: number; interval: number; sharers: number[] }>[];
 };
-export type Rec = { id: number; chore: number; member: number; day: Day; factor: number | null };   // factor null = 還在評分
+export type Rec = { id: number; chore: number; member: number; day: Day; factor: number | null; rated?: boolean };   // factor null = 還在評分；rated = 有人評過
+/** 誰在哪件家事上被扣過分：「家事|室友」→ 哪幾筆、各做到哪一天。編號 = 登記的先後 */
+export type Cuts = Map<string, { id: number; day: Day }[]>;
 
 export type Input = {
   rent: Rev<{ total: number }>[];
@@ -191,9 +193,16 @@ export type Claim = { day: Day; pts: number; money: number };
 /**
  * 每件家事照完成時間依序：一筆紀錄拿走「到它那天為止、還沒被拿走的分數」× 評分倍數，
  * 打折留下的留在原本那幾天，給下一筆。還在評分的先當滿分算（只給試算看）。
- * 回傳每筆紀錄拿了哪幾天多少分，以及每件家事每天最後還剩多少比例沒人拿。
+ * 自己被扣掉的分數，自己再登記時要有人評過才拿得到：不然被評 0 分以後再登一次，沒人再評就全部拿回去了。
+ * 別人來做照樣拿得到；自己被扣之後新累積的也不受影響。先後看登記的順序，不看填的日期：不然把日期往前填一天就繞過去了。
+ * 回傳每筆紀錄拿了哪幾天多少分、因為沒人評而沒拿到幾分，以及每件家事每天最後還剩多少比例沒人拿。
  */
-export function replay(lots: Lots, records: Rec[], use: (r: Rec) => boolean = () => true) {
+export function replay(lots: Lots, records: Rec[], use: (r: Rec) => boolean = () => true, before: Cuts = new Map()) {
+  const cuts: Cuts = new Map([...before].map(([k, v]) => [k, [...v]])), held = new Map<number, number>();
+  for (const r of records) if (use(r) && r.factor != null && r.factor < 1) {
+    const k = `${r.chore}|${r.member}`;
+    (cuts.get(k) ?? cuts.set(k, []).get(k)!).push({ id: r.id, day: r.day });
+  }
   const claims = new Map<number, Claim[]>();
   const left = new Map<number, Map<Day, number>>();   // 家事 → 天 → 剩下的比例
   const byChore = new Map<number, Rec[]>();
@@ -203,11 +212,13 @@ export function replay(lots: Lots, records: Rec[], use: (r: Rec) => boolean = ()
     const recs = (byChore.get(chore) ?? []).sort((a, b) => (a.day < b.day ? -1 : a.day > b.day ? 1 : a.id - b.id));
     for (const r of recs) {
       const f = r.factor ?? 1;
+      const own = r.rated ? "" : (cuts.get(`${chore}|${r.member}`) ?? []).reduce((a, c) => (c.id < r.id && c.day > a ? c.day : a), "");
       const out: Claim[] = [];
       for (const [d, x] of rem) {
         if (d > r.day) break;
         if (x <= 0) continue;
         const l = mine.get(d)!;
+        if (d <= own) { held.set(r.id, (held.get(r.id) ?? 0) + x * l.pts); continue; }
         if (x * f * l.pts > 0) out.push({ day: d, pts: x * f * l.pts, money: x * f * l.money });
         rem.set(d, x * (1 - f));
       }
@@ -216,20 +227,29 @@ export function replay(lots: Lots, records: Rec[], use: (r: Rec) => boolean = ()
     }
     left.set(chore, rem);
   }
-  return { claims, left };
+  return { claims, left, cuts, held };
 }
 
 // ---- 結算過的期不再重算：結算時存下「還沒被拿走的」，下一期從那裡接著算
 
-/** 剩下的份。keep 之後的日子還有沒定案的紀錄要來拿，分開留著；更早的併成一份 */
-export function packLots(lots: Lots, left: Map<number, Map<Day, number>>, end: Day, keepFrom: (chore: number) => Day, skip: Set<number>) {
+/** 剩下的份。keep 之後的日子還有沒定案的紀錄要來拿，分開留著；更早的併成一份。
+ *  有人被扣過分的家事，在他被扣的那天切開：那天以前的他要有人評過才拿得到，之後的不用 */
+export function packLots(lots: Lots, left: Map<number, Map<Day, number>>, end: Day, keepFrom: (chore: number) => Day, skip: Set<number>, cuts: Cuts = new Map()) {
+  const cutDays = new Map<number, Day[]>();
+  for (const [k, v] of cuts) { const c = Number(k.split("|")[0]); cutDays.set(c, [...(cutDays.get(c) ?? []), ...v.map((x) => x.day)].sort()); }
   const out: [number, [Day, number, number, [number, number][]][]][] = [];
   for (const [chore, rem] of left) {
     if (skip.has(chore)) continue;
-    const mine = new Map<Day, Lot>(), keep = keepFrom(chore);
+    const mine = new Map<Day, Lot>(), keep = keepFrom(chore), at = cutDays.get(chore) ?? [];
+    // 切點不能晚於 keep 前一天：還沒定案的那筆只拿得到它那天以前的
+    const old = (d: Day) => {
+      if (!at.length) return OLD;
+      const c = at.find((x) => d <= x);
+      return c == null ? addDays(at.at(-1)!, 1) : c < keep ? c : addDays(keep, -1);
+    };
     for (const [d, x] of rem) {
       if (d >= end || x <= 0) continue;
-      const l = lots.get(chore)!.get(d)!, k = d < keep ? OLD : d;
+      const l = lots.get(chore)!.get(d)!, k = d < keep ? old(d) : d;
       const t = mine.get(k) ?? mine.set(k, { pts: 0, money: 0, share: new Map() }).get(k)!;
       t.pts += x * l.pts; t.money += x * l.money;
       for (const [id, y] of l.share) t.share.set(id, (t.share.get(id) ?? 0) + x * y);
@@ -252,8 +272,9 @@ export class Ledger {
   periodInfo = new Map<Day, { rent: number; points: number; price: number | null }>();
   /** 每件家事每天產出的分數和它的價錢；prev = 以前的期結算後剩下的 */
   lots: Lots = new Map();
-  constructor(inp: Input, first: Day, until: Day, prev?: Lots) {
-    this.inp = inp;
+  cuts: Cuts;
+  constructor(inp: Input, first: Day, until: Day, prev?: Lots, cuts: Cuts = new Map()) {
+    this.inp = inp; this.cuts = cuts;
     for (let d = first; d < until; d = addDays(d, 1)) this.days.set(d, calcDay(inp, d));
     // 每分價整期一個：這期的公共租金 ÷ 這期產出的總分。
     // 只算有產出的那幾天（一個人住的那天不產生分數，也不計它的公共租金）；
@@ -278,7 +299,7 @@ export class Ledger {
     }
   }
 
-  replay(use?: (r: Rec) => boolean) { return replay(this.lots, this.inp.records, use); }
+  replay(use?: (r: Rec) => boolean) { return replay(this.lots, this.inp.records, use, this.cuts); }
 
   value(c: Claim[]) { return c.reduce((a, x) => a + x.money, 0); }
 

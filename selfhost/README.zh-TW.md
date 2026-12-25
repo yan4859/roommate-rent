@@ -1,24 +1,12 @@
-# 自己架（樹莓派、舊電腦）
+# 在自己的電腦上架
 
 [English](README.md)
 
 跟 Cloudflare 版是同一份程式，只是資料存在你自己機器上的一個檔案裡。手機只要連得到這台機器就能用。
 
-## 樹莓派：寫好一張卡，插上就能用
+## Linux
 
-不用打指令。需要：64 位元的樹莓派（3、4、5 或 Zero 2 W）、8 GB 以上的 microSD 記憶卡、一台用來寫卡的電腦。**卡裡原本的東西會全部清掉。**
-
-1. 安裝 [Raspberry Pi Imager](https://www.raspberrypi.com/software/)。
-2. 下載 [roommate-rent.rpi-imager-manifest](https://github.com/yan4859/roommate-rent/releases/latest/download/roommate-rent.rpi-imager-manifest)，按兩下。Imager 會打開，系統只列出合租帳本。
-3. 選你的樹莓派和記憶卡，照畫面填 Wi-Fi 和時區，寫入。
-4. 卡插進樹莓派，接上電源，等大約三分鐘。
-5. 手機連同一個 Wi-Fi，打開 `http://roommate-rent.local`。打不開的話，把樹莓派接上螢幕，畫面上有另一個數字的網址。
-
-系統和合租帳本都會自己更新。要改設定，把卡插回電腦，打開 `roommate-rent/settings.txt`。從網路登入這台樹莓派的功能是關的，要用的話在 Imager 打開 SSH。
-
-## 已經在用的樹莓派或 Linux
-
-需要：64 位元的 Raspberry Pi OS 或 Debian／Ubuntu（Pi 4 1GB 就夠，伺服器約用 50–60MB 記憶體）。
+需要 64 位元的 Debian 或 Ubuntu，伺服器約用 60MB 記憶體。
 
 ```bash
 sudo apt install -y git
@@ -51,7 +39,7 @@ sudo ./selfhost/install-linux.sh
 
 ### 更新
 
-打開自動更新之後（寫好的卡預設就是開的），每天凌晨和每次開機幾分鐘後，會檢查有沒有新版。
+打開自動更新之後，每天凌晨和每次開機幾分鐘後，會檢查有沒有新版。
 
 - 新版發行滿兩天才換；大版本（例如 1 變 2）不會自己換。
 - 換之前先核對下載檔的 SHA-256，再存一份資料。
@@ -62,7 +50,7 @@ sudo ./selfhost/install-linux.sh
 ### 穩定的重點
 
 1. **全家固定用同一個網址打開。** 同一台機器用 IP、用機器名稱、用 Tailscale 打開，手機會當成三個不同的網站，各記各的登入。選一個，分享出去的連結就用那個。
-2. **SD 卡**：資料庫在斷電時不會壞（最多少掉最後幾秒），但 SD 卡本身會老化。想更保險就把 `BACKUP_DIR` 指到隨身碟。
+2. **硬碟會壞**：斷電不會弄壞資料庫（最多少掉最後幾秒），硬碟本身壞掉就沒辦法了。想更保險就把 `BACKUP_DIR` 指到隨身碟。
 3. **網頁上的「匯出」**也是一種備份，誰都可以按。
 
 ### 在外面也要能用

@@ -188,8 +188,8 @@ export async function completeChore(db: Db, h: House, choreTypeId: number, membe
 
 /** 按錯了：登記的人結算前可以撤回，就當沒登記過（分數還給下一個真的做的人）。幫人做的事連交易一起撤回 */
 export async function undoChore(db: Db, h: House, doneId: number, memberId: number, now: number) {
-  const d = await db.first<{ member_id: number; settled_in: number | null; kind: string; job_id: number | null }>(
-    `SELECT d.member_id, d.settled_in, c.kind, (SELECT j.job_id FROM job j WHERE j.done_id = d.done_id) AS job_id
+  const d = await db.first<{ member_id: number; settled_in: number | null; kind: string; job_id: number | null; reviewed: number }>(
+    `SELECT d.member_id, d.settled_in, c.kind, (COALESCE(d.factor, 1) < 1 OR EXISTS (SELECT 1 FROM chore_rating r WHERE r.done_id = d.done_id)) AS reviewed, (SELECT j.job_id FROM job j WHERE j.done_id = d.done_id) AS job_id
      FROM chore_done d JOIN chore_type c ON c.chore_type_id = d.chore_type_id WHERE d.done_id = ? AND c.house_id = ?`, doneId, h.house_id);
   if (!d) fail(50201, "找不到這筆紀錄");
   if (d!.member_id !== memberId) fail(50126, "只能撤回自己登記的");
@@ -197,6 +197,15 @@ export async function undoChore(db: Db, h: House, doneId: number, memberId: numb
   if (d!.job_id != null) {   // 有交易的留著紀錄（標成撤回），不刪
     await J.withdraw(db, h as any, { member_id: memberId } as any, d!.job_id, now);
     await db.run(`UPDATE chore_done SET status = 'rejected', factor = 0, points = 0 WHERE done_id = ?`, doneId);
+    return { ok: true };
+  }
+  // 已經有人評過：留著紀錄、算 0 分。整筆刪掉的話，撤回重登就能把別人的評分洗掉
+  if (d!.reviewed) {
+    await db.batch([
+      db.prep(`UPDATE mess SET cleaner_id = NULL, cleaned_at = NULL, clean_done_id = NULL WHERE clean_done_id = ?`, doneId),
+      ...["chore_done_with", "chore_photo"].map((t) => db.prep(`DELETE FROM ${t} WHERE done_id = ?`, doneId)),
+      db.prep(`UPDATE chore_done SET status = 'rejected', factor = 0, points = 0, rated = 1, undone_at = ? WHERE done_id = ? AND settled_in IS NULL`, now, doneId),
+    ]);
     return { ok: true };
   }
   await db.batch([
@@ -280,8 +289,8 @@ export async function finalize(db: Db, h: House, doneId: number) {
       AND (done_at < ? OR (done_at = ? AND done_id < ?))`, d.chore_type_id, doneId, d.done_at, d.done_at, doneId)) return false;
   const levels = (await db.all<{ level: number }>(`SELECT level FROM chore_rating WHERE done_id = ?`, doneId)).map((r) => r.level);
   const f = levels.length ? median(levels) : 1;
-  const stmts = [db.prep(`UPDATE chore_done SET factor = ?, points = ?, raw_points = ?, status = ? WHERE done_id = ? AND status = 'pending'`,
-    f, round4(d.raw * f), d.raw, f === 0 ? "rejected" : "confirmed", doneId)];
+  const stmts = [db.prep(`UPDATE chore_done SET factor = ?, points = ?, raw_points = ?, status = ?, rated = ? WHERE done_id = ? AND status = 'pending'`,
+    f, round4(d.raw * f), d.raw, f === 0 ? "rejected" : "confirmed", levels.length ? 1 : 0, doneId)];
   await db.batch(stmts);
   return true;
 }
@@ -296,18 +305,18 @@ export async function finalizeDue(db: Db, h: House, now: number, limit = 200, ze
      FROM chore_done d JOIN chore_type c ON c.chore_type_id = d.chore_type_id
      WHERE c.house_id = ? AND d.status = 'pending' AND COALESCE(d.recorded_at, d.done_at) <= ? ORDER BY d.done_at, d.done_id LIMIT ?`,
     h.house_id, now - RATE_WINDOW, limit);
-  const simple: { id: number; f: number; p: number; raw: number; st: string }[] = [];
+  const simple: { id: number; f: number; p: number; raw: number; st: string; n: number }[] = [];
   const zeros: number[] = [];
   for (const d of due) {
     const levels = d.levels ? d.levels.split(",").map(Number) : [];
     const f = levels.length ? median(levels) : 1;
-    simple.push({ id: d.done_id, f, p: round4(d.raw * f), raw: d.raw, st: f === 0 ? "rejected" : "confirmed" });
+    simple.push({ id: d.done_id, f, p: round4(d.raw * f), raw: d.raw, st: f === 0 ? "rejected" : "confirmed", n: levels.length ? 1 : 0 });
   }
   if (simple.length) {
     const j = JSON.stringify(simple);
     const pick = (k: string) => `(SELECT json_extract(x.value, '$.${k}') FROM json_each(?) x WHERE json_extract(x.value, '$.id') = chore_done.done_id)`;
-    await db.run(`UPDATE chore_done SET factor = ${pick("f")}, points = ${pick("p")}, raw_points = ${pick("raw")}, status = ${pick("st")}
-      WHERE status = 'pending' AND done_id IN (SELECT json_extract(value, '$.id') FROM json_each(?))`, j, j, j, j, j);
+    await db.run(`UPDATE chore_done SET factor = ${pick("f")}, points = ${pick("p")}, raw_points = ${pick("raw")}, status = ${pick("st")}, rated = ${pick("n")}
+      WHERE status = 'pending' AND done_id IN (SELECT json_extract(value, '$.id') FROM json_each(?))`, j, j, j, j, j, j);
   }
   void zeros; void zeroLimit;
   return due.length;

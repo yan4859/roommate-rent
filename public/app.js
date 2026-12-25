@@ -398,8 +398,10 @@ const suggestPoints = (m, d, e) => Math.max(0.5, Math.round(m / 10 * d * e * 2) 
 let ratedPending = new Set();          // 我評過、還沒公布的（伺服器只告訴本人）
 const skipKey = () => `skip:${TOKEN}`;
 const skipped = () => new Set(JSON.parse(localStorage.getItem(skipKey()) || "[]"));
-// 等我評分的：別人登記、還在評分期、我還沒評也沒略過；0 分的不用評
-const toRate = () => (me ? S.done.filter((d) => d.status === "pending" && d.member_id !== me && d.raw_points >= 0.01
+// 等我評分的：別人登記、還在評分期、我還沒評也沒略過；0 分的不用評。
+// 例外：前面被扣的分數之後可能算到這筆（他自己上次被扣的，或同一件家事前一筆還在評），現在是 0 分也要評得到
+const nextInLine = (d) => S.done.some((x) => x.status === "pending" && x.chore_type_id === d.chore_type_id && x.done_id !== d.done_id && x.done_at <= d.done_at);
+const toRate = () => (me ? S.done.filter((d) => d.status === "pending" && d.member_id !== me && (d.raw_points >= 0.01 || d.held >= 0.01 || nextInLine(d))
   && !(withMe(d) && withMe(d).state !== "no") && !ratedPending.has(d.done_id) && !skipped().has(d.done_id)) : []);
 /** 一起做：這筆裡的我；等我回答的 */
 const withMe = (d) => d.withs?.find((w) => w.id === me);
@@ -522,6 +524,8 @@ async function load(soft = false) {
     document.querySelectorAll(".tab").forEach((x) => x.classList.remove("on"));
     return renderDoor(!soft);
   }
+  // 我上次被扣掉的分數，這次要有人評過才算：卡片和登記畫面都只先寫一定拿得到的
+  for (const c of S.chores) if (c.own?.[me]) { c.cut = c.accrued_points - c.own[me].pts; c.accrued_points = c.own[me].pts; c.accrued_money = Math.round(c.own[me].money); }
   ratedPending = new Set(who?.rated_pending || []);
   myRatings = new Map((who?.my_ratings || []).map((x) => [x.done_id, x]));
   myQuotes = new Map((who?.my_quotes || []).map((x) => [x.offer_id, x.quote]));
@@ -854,6 +858,7 @@ async function renderChores() {
       <div class="muted small">${t("every", Number(c.interval_days), Number(c.full_points))}</div>${share}
       <div class="pts num">${c.accrued_money > 0 ? `<span class="muted small">${t("aboutPre")}</span>${money(c.accrued_money)}<small>${t("nowWorth", pts(c.accrued_points))}</small>` : `${pts(c.accrued_points)}<small>${t("accruing")}</small>`}</div>
       <div class="bar"><i style="width:${Math.min(ratio, 1) * 100}%"></i></div>${messTag}
+      ${c.cut >= 0.05 ? `<div class="cut-note muted">${t("cutMine", pts(c.cut))}</div>` : ""}
       <div class="muted small">${c.last_done_at ? t("lastBy", esc(c.last_done_by_name || ""), ago(c.last_done_at)) + (ratio > 1 ? t("overdue") : "") : t("nobodyYetPeriodic")}</div>
       <button class="primary" data-done="${c.chore_type_id}" ${canWrite() ? "" : "disabled"}>${t("iDidIt")}</button>
     </div>`;
@@ -1495,6 +1500,7 @@ function statusText(d) {
   const st = t("st");
   if (d.kind === "per_use" && d.factor === 1) return `<span class="chip">${t("perUseChip")}</span>`;   // 按次型不評分，錢在「幫人做的事」
   if (d.status === "pending") return `<span class="chip pending">${st.pending}</span>`;
+  if (d.undone) return `<span class="chip rejected">${t("jobWithdrawn")}</span>`;
   if (d.status === "rejected") return `<span class="chip rejected">${st.zero}</span>`;
   const f = d.factor;
   return `<span class="chip confirmed">${f == null ? st.legacy : f >= 1 ? st.full : `${Math.round(f * 100)}%`}</span>`;
@@ -1518,6 +1524,7 @@ function rateCard(d) {
   return `<div class="card rate-item" id="rate-${d.done_id}">
     <div>${t("didChore", esc(d.member), esc(dn(d.chore)))}</div>
     <div class="muted small">${doneMeta(d, true)}</div>
+    ${d.held >= 0.05 ? `<div class="small">${t("cutHeld", esc(d.member), pts(d.held))}</div>` : d.raw_points < 0.01 ? `<div class="small">${t("cutNext")}</div>` : ""}
     ${donePhotos(d)}
     <div class="rate-btns" role="group" aria-label="${t("rateGroup")}">
       ${[1, 0.7, 0.3, 0].map((l) => `<button class="ghost ${dr?.level === l ? "sel" : ""}" aria-pressed="${dr?.level === l}"
@@ -2039,7 +2046,7 @@ function noticeText(n) {
   const n1 = p?.kind === "settings" ? p.data.ops.flatMap(describeOp).length : 1, swap = p?.data.scope === "swap" || p?.data.scope === "delete" || p?.data.scope === "lost";
   const what = p ? describe(p)[0] + (n1 > 1 && !swap ? t("andMore", n1) : "") : "";   // describe 回的是已經跳脫過的 HTML
   const f = t("nt")[n.kind];
-  return f ? f({ who: esc(who), by: n.by_id, what, device: esc(deviceText(d)), name: esc(d.name ?? ""), to: d.to ? esc(memberName(d.to)) : "", of: d.member_id ? esc(memberName(d.member_id)) : "", start: d.start ? md(d.start) : "", owner: d.owner, collector: d.collector }) : "";
+  return f ? f({ who: esc(who), by: n.by_id, what, device: esc(deviceText(d)), name: esc(d.name ?? ""), to: d.to ? esc(memberName(d.to)) : "", of: d.member_id ? esc(memberName(d.member_id)) : "", start: d.start ? md(d.start) : "", n: Number(d.n), from: d.from ? md(d.from) : "", until: d.until ? md(d.until) : "", owner: d.owner, collector: d.collector }) : "";
 }
 function newsCard() {
   const list = (S.notices || []).map((n) => [n, noticeText(n)]).filter(([, x]) => x);

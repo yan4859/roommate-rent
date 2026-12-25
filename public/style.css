@@ -90,6 +90,7 @@ h3 { font-size: 17px; }
 .chore.overdue .pts { color: var(--orange); }
 .chore.overdue .bar i { background: var(--orange); }
 .chore > .muted.small:last-of-type { grid-column: 1 / -1; }
+.chore .cut-note { grid-column: 1 / -1; font-size: 14px; }
 .chore button { grid-column: 1 / -1; margin-top: 6px; }
 @media (min-width: 760px) {
   .grid { display: grid; grid-template-columns: 1fr 1fr; }

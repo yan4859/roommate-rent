@@ -10,7 +10,7 @@ import type { Db } from "./db.ts";
 export const KINDS = {
   device: "id", reset_you: "id", lost_you: "id",
   proposal: "act", join: "act", view_ask: "act", consent: "act", mess: "act", paid: "act", handover: "act",
-  bill: "info", visit: "info", link: "info", claimed: "info", passed: "info", rejected: "info", blocked: "info", role: "info", advance: "info", voided: "info",
+  bill: "info", visit: "info", link: "info", claimed: "info", passed: "info", rejected: "info", blocked: "info", role: "info", advance: "info", voided: "info", away: "info",
 } as const;
 export type Kind = keyof typeof KINDS;
 export const KEEP_DAYS = 7;

@@ -254,6 +254,7 @@ export async function overview(db: Db, h: House, now: number, env: { TRIAL_DAYS?
       const base = Math.max(c.active_from, st, c.last_done_at ?? 0);
       c.points_per_day = c.full_points / c.interval_days;
       c.accrued_money = Math.round(snap.accrued.get(c.chore_type_id)?.money ?? 0);   // 現在做大約拿多少錢
+      if (snap.own.has(c.chore_type_id)) c.own = snap.own.get(c.chore_type_id);   // 被扣過分的人再做一次，沒人評只拿得到這些
       c.accrued_points = snap.accrued.get(c.chore_type_id)?.pts ?? 0;   // 照天算、扣掉已經被拿走的（打折留下的也算在內）
       c.accrue_from = ts(base);
     }
@@ -275,8 +276,9 @@ export async function overview(db: Db, h: House, now: number, env: { TRIAL_DAYS?
             (SELECT group_concat(p.photo_id) FROM chore_photo p WHERE p.done_id = d.done_id) AS photo_list,
             (SELECT json_group_array(json_object('id', w.member_id, 'state', w.state)) FROM chore_done_with w WHERE w.done_id = d.done_id) AS withs,
             d.settled_in IS NOT NULL AS settled,
-            CASE WHEN d.status = 'pending' THEN NULL ELSE (SELECT COUNT(*) FROM chore_rating r WHERE r.done_id = d.done_id) END AS rating_count,
-            CASE WHEN d.status = 'pending' THEN NULL ELSE COALESCE(
+            d.undone_at IS NOT NULL AS undone,
+            CASE WHEN d.status = 'pending' OR d.undone_at IS NOT NULL THEN NULL ELSE (SELECT COUNT(*) FROM chore_rating r WHERE r.done_id = d.done_id) END AS rating_count,
+            CASE WHEN d.status = 'pending' OR d.undone_at IS NOT NULL THEN NULL ELSE COALESCE(
               (SELECT json_group_array(r.comment) FROM chore_rating r WHERE r.done_id = d.done_id AND r.comment IS NOT NULL HAVING COUNT(*) > 0),
               (SELECT json_group_array(x.comment) FROM chore_confirm x WHERE x.done_id = d.done_id AND x.comment IS NOT NULL HAVING COUNT(*) > 0))
             END AS comments
@@ -294,6 +296,7 @@ export async function overview(db: Db, h: House, now: number, env: { TRIAL_DAYS?
     d.comments = d.comments ? JSON.parse(d.comments) : [];
     // 週期型的分數以每天的帳為準；登記當下存的是舊算法（照秒算），不給畫面用，免得同一筆出現兩個數字
     if (d.kind === "periodic" && snap.recPoints.has(d.done_id)) d.points = d.raw_points = snap.recPoints.get(d.done_id);
+    if (d.status === "pending" && snap.held.has(d.done_id)) d.held = snap.held.get(d.done_id);   // 他自己上次被扣的：有人評這筆才算給他
     delete d.recorded_at; delete d.for_list; delete d.photo_list;
   }
 
@@ -443,7 +446,7 @@ const TABLES: { t: string; where: (hid: number) => string; id?: string }[] = [
   { t: "leave_note", where: (h) => `member_id IN ${memberOf(h)}`, id: "note_id" },
 ];
 
-export const EXPORT_VERSION = 6;   // 5：一起做的人、看到的時間；6：付款紀錄、不加入的人、照舊的租金
+export const EXPORT_VERSION = 7;   // 5：一起做的人、看到的時間；6：付款紀錄、不加入的人、照舊的租金；7：這筆有沒有人評過
 
 // 匿名的東西不放進匯出檔：拿到連結的人都能匯出，放進去就看得到誰評了幾分、投了什麼。
 // 已經有結果的不受影響（結果另外存）；還沒結束的，匯入後重新評、重新投。
@@ -484,7 +487,8 @@ const COLS: Record<string, [string, string?, string?][]> = {
     ["reluctance", undefined, "json_extract(value, '$.effort')"]],
   chore_sharer: [["chore_type_id", "chore_type"], ["member_id", "member"]],
   chore_done: [["done_id", "chore_done"], ["chore_type_id", "chore_type"], ["member_id", "member"], ["done_at"], ["points"],
-    ["is_outsourced"], ["status"], ["note"], ["recorded_at"], ["qty", undefined, "1"], ["raw_points"], ["factor"], ["settled_in", "period"]],
+    ["is_outsourced"], ["status"], ["note"], ["recorded_at"], ["qty", undefined, "1"], ["raw_points"], ["factor"], ["settled_in", "period"],
+    ["rated", undefined, "1"], ["undone_at"]],
   chore_done_for: [["done_id", "chore_done"], ["member_id", "member"]],
   chore_done_with: [["done_id", "chore_done"], ["member_id", "member"], ["state"], ["at"]],
   chore_rating: [["done_id", "chore_done"], ["rater_id", "member"], ["level"], ["comment"], ["rated_at"]],
@@ -628,7 +632,7 @@ function fillWait(data: any) {
 export async function importHouse(db: Db, data: any, now: number, opt: { codes?: { id: number; hash: string }[]; demo?: boolean } = {}) {
   if (data?.format === "roommate-rent" && Number.isInteger(data?.version) && data.version > EXPORT_VERSION)
     fail(50046, "這個檔案是比較新的版本匯出的，請先把這裡的程式更新到最新版再匯入");
-  if (data?.format !== "roommate-rent" || ![1, 2, 3, 4, 5, 6].includes(data?.version) || !data?.house) fail(50040, "這不是合租帳本匯出的檔案");
+  if (data?.format !== "roommate-rent" || ![1, 2, 3, 4, 5, 6, 7].includes(data?.version) || !data?.house) fail(50040, "這不是合租帳本匯出的檔案");
   const hs = data.house, version = data.version as number;
   if (!isMonth(hs.start_month) || !validTz(hs.tz ?? "Asia/Taipei") || !(Number.isInteger(Number(hs.total_rent)) && Number(hs.total_rent) > 0))
     fail(50041, "匯出檔裡的家資料不完整");

@@ -94,6 +94,69 @@ async function expectError(fn: () => Promise<unknown>, code: number, name: strin
 
 const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
 
+/** 被扣掉的分數，同一個人再登記時要有人評過才拿得到（不然匿名評分擋不住沒做的人） */
+async function testCutPoints() {
+  console.log("被扣掉的分數不能自己拿回去：連登兩筆、評完再登、撤回重登、等換期再登");
+  const T = (d: string, hh = 20, mm = 0) => day(d, hh) + mm * 60;
+  const did = async (h: B.HouseRow, start: string) => JSON.parse((await bill(h, start)).A.detail).done_points;
+  const settle = async (h: B.HouseRow, t: number) => { await R.finalizeDue(db, h, t); await B.ensure(db, h, t); };
+  const zero = async (h: B.HouseRow, id: number, who: number[], t: number, level = 0) => { for (const x of who) await R.rateChore(db, h, id, x, level, null, t); };
+  const fresh = async (n: string) => { const x = await makeHouse(n); await B.ensure(db, x.h, day("2026-09-02")); return x; };
+  const log = (h: B.HouseRow, c: number, who: number, t: number) => R.completeChore(db, h, c, who, t, {});
+
+  { const { h, ids: [a, b, c, d], ch } = await fresh("連登兩筆");
+    const x = await log(h, ch[0], a, T("2026-09-20")); await log(h, ch[0], a, T("2026-09-20", 20, 5));
+    await zero(h, x.done_id, [b, c, d], T("2026-09-20", 21));
+    await settle(h, day("2026-10-03"));
+    check("連登兩筆、第一筆被評 0 分：第二筆拿不到", (await did(h, "2026-10-01")) === 0); }
+
+  { const { h, ids: [a, b, c, d], ch } = await fresh("日期往前填");
+    await log(h, ch[1], a, T("2026-09-05"));   // 之前好好做的，不受後來被扣的影響
+    const x = await log(h, ch[0], a, T("2026-09-20")); await zero(h, x.done_id, [b, c, d], T("2026-09-20", 21));
+    await R.completeChore(db, h, ch[0], a, T("2026-09-21"), { doneAt: T("2026-09-19") });
+    const y = await log(h, ch[1], a, T("2026-09-22")); await zero(h, y.done_id, [b, c, d], T("2026-09-22", 21));
+    await settle(h, day("2026-10-03"));
+    check("被評 0 分以後，把日期往前填一天再登也拿不到；更早好好做的 5 分還在", (await did(h, "2026-10-01")) === 5); }
+
+  { const { h, ids: [a, b, c, d], ch } = await fresh("評完再登");
+    const x = await log(h, ch[0], a, T("2026-09-20")); await zero(h, x.done_id, [b, c, d], T("2026-09-20", 21));
+    await log(h, ch[0], a, T("2026-09-25"));
+    await settle(h, day("2026-09-28"));
+    const mine = (await B.snapshot(db, await reload(h), day("2026-09-28"))).own.get(ch[0])?.[a];
+    check(`評 0 分以後再登、沒人評：只拿新累積的 5 分；畫面給本人看的也是（9/26～9/28 的 ${mine?.pts} 分）`, mine?.pts === 3);
+    await settle(h, day("2026-10-03"));
+    check("帳單上 A 做了 5 分", (await did(h, "2026-10-01")) === 5);
+    await log(h, ch[0], a, T("2026-10-05"));   // 換期以後再登：上一期被扣的還是拿不到，9/26 起的拿得到
+    const y = await log(h, ch[1], b, T("2026-10-05"));
+    await settle(h, day("2026-11-03"));
+    check("等換期再登也拿不到（9/26～10/5 是 10 分）", (await did(h, "2026-11-01")) === 10 && y.done_id > 0);
+    await log(h, ch[0], c, T("2026-11-05"));
+    await settle(h, day("2026-12-03"));
+    const dc = JSON.parse((await bill(h, "2026-12-01")).C.detail).done_points;
+    check(`別人來做，留下的 20 分全部拿得到（20 ＋ 10/6～11/5 的 31 ＝ ${dc}）`, dc === 51); }
+
+  { const { h, ids: [, b] } = await fresh("補登不在家");
+    const told = () => db.all<{ data: string }>(`SELECT data FROM notice WHERE house_id = ? AND kind = 'away'`, h.house_id);
+    await U.setAbsence(db, h, me(b), { days: ["2026-09-25"] }, day("2026-09-20"));
+    check("事前登記不在家：不用通知", (await told()).length === 0);
+    for (let k = 0; k < 2; k++) await U.setAbsence(db, h, me(b), { days: ["2026-09-06", "2026-09-07"] }, day("2026-09-20"));
+    check("事後補登：全家收到一次通知，寫了哪幾天", (await told()).map((x) => x.data).join() === '{"from":"2026-09-06","until":"2026-09-07","n":2}'); }
+
+  { const { h, ids: [a, b, c, d], ch } = await fresh("真的重做");
+    const x = await log(h, ch[0], a, T("2026-09-20")); await zero(h, x.done_id, [b, c, d], T("2026-09-20", 21));
+    const y = await log(h, ch[0], a, T("2026-09-21")); await zero(h, y.done_id, [b], T("2026-09-21", 21), 1);
+    await settle(h, day("2026-10-03"));
+    check("真的重做、有一位室友評滿分：21 分全部拿到", (await did(h, "2026-10-01")) === 21); }
+
+  { const { h, ids: [a, b, c], ch } = await fresh("撤回重登");
+    const x = await log(h, ch[0], a, T("2026-09-20")); await zero(h, x.done_id, [b, c], T("2026-09-20", 21));
+    await R.undoChore(db, h, x.done_id, a, T("2026-09-20", 22)); await log(h, ch[0], a, T("2026-09-20", 23));
+    const y = await log(h, ch[1], a, T("2026-09-20")); await R.undoChore(db, h, y.done_id, a, T("2026-09-20", 21));   // 沒人評過的，照舊當作沒登記過
+    await log(h, ch[1], a, T("2026-09-20", 22));
+    await settle(h, day("2026-10-03"));
+    check("有人評過才撤回重登：拿不到；沒人評過的按錯撤回：重登照樣 20 分", (await did(h, "2026-10-01")) === 20); }
+}
+
 // ---------------------------------------------------------------- 一～六：每天的帳
 
 async function testPeriodSettle() {
@@ -754,7 +817,8 @@ async function testFixes() {
   await post(`/done/${r1.data.done_id}/rate`, { level: 0.7 }, c, t);
   await post(`/done/${r1.data.done_id}/undo`, {}, b, t);
   const r2 = await post(`/chores/${ch("拖地")}/done`, {}, c, t + 600);
-  check(`撤回以後當作沒登記過，累積的分數給下一個做的人（${r2.data.points} 分）`, r2.data.points === 3.125 && !(await overview(tok, t + 601)).done.some((x: any) => x.member_id === B));
+  const un = (await overview(tok, t + 601)).done.find((x: any) => x.member_id === B);
+  check(`撤回以後，累積的分數給下一個做的人（${r2.data.points} 分）；有人評過的留著標「撤回了」，不公布評分`, r2.data.points === 3.125 && !!un.undone && un.points === 0 && un.rating_count == null && !un.comments.length);
 
   // 第二層：平常 1 分；一次 5 分要對方親自同意
   for (let i = 0; i < 2; i++) await post(`/chores/${ch("洗碗")}/done`, { minutes: 10, difficulty: 1, reluctance: 1, for: [B], quote: 30 }, a, t + 1000 + i * 100);
@@ -1721,7 +1785,8 @@ async function testDemo() {
 }
 
 try {
-  await testPeriodSettle();
+  await testCutPoints();
+await testPeriodSettle();
   await testPendingCarry();
   await testPeople();
   await testRetireRefund();

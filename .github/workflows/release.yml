@@ -1,4 +1,4 @@
-# Push a tag like v1.0.0: run the tests, build the Raspberry Pi image, and prepare a draft release to check and publish by hand.
+# Push a tag like v1.0.0: run the tests, pack the app, and prepare a draft release to check and publish by hand.
 name: Release
 on:
   push:
@@ -13,7 +13,7 @@ jobs:
   # Machines at home update themselves to this release. Make sure the newest published one can get here.
   upgrade:
     if: github.repository == 'yan4859/roommate-rent'
-    runs-on: ubuntu-24.04-arm
+    runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
@@ -31,20 +31,18 @@ jobs:
   release:
     needs: [test, upgrade]
     if: github.repository == 'yan4859/roommate-rent'
-    runs-on: ubuntu-24.04-arm
-    timeout-minutes: 60
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       contents: write
     steps:
       - uses: actions/checkout@v7
       - name: Check that the tag matches the version
         run: test "v$(jq -r .version package.json)" = "$GITHUB_REF_NAME"
-      - name: Build the Raspberry Pi image
+      - name: Pack the app
         run: |
-          sudo apt-get update -q
-          sudo apt-get install -yq jq xz-utils parted e2fsprogs
-          sudo ./selfhost/pi-image/build.sh "$GITHUB_REF_NAME" out
-          (cd out && sha256sum -c SHA256SUMS && ls -l)
+          ./selfhost/pack.sh out
+          (cd out && sha256sum *.tar.gz > SHA256SUMS && cat SHA256SUMS)
       - name: Prepare a draft release
         env:
           GH_TOKEN: ${{ github.token }}
