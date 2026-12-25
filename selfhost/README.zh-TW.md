@@ -43,7 +43,9 @@ sudo ./selfhost/install-linux.sh
 - **Tailscale**（每支手機都要裝 Tailscale App）：`sudo tailscale serve --bg 8787`，之後用 `https://<機器名>.<你的 tailnet>.ts.net` 打開。順便有 https。
 - **Cloudflare Tunnel**（手機不用裝東西，要有自己的網域）：照 Cloudflare 的說明把網址指到 `http://localhost:8787`，`/etc/roommate-rent.env` 裡設 `TRUST_PROXY=1`。
 
-## 手動執行（Mac、Windows、沒有 systemd 的機器）
+## 手動執行
+
+給 Mac、Windows，或沒有 systemd 的 Linux 機器用。
 
 裝 [Node.js 24 以上](https://nodejs.org/)，然後：
 
