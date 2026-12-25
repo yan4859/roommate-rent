@@ -1836,6 +1836,9 @@ $("#photo-dialog").addEventListener("click", async (e) => {
 
 // ---------------------------------------------------------------- 設定：主人提出改動，其他人看
 
+/** 空著或超出範圍的欄位：當場指出是哪一格，不加進草稿（不然空的租金會變成 0 元、空的名稱會擋住整批） */
+const filled = (...xs) => xs.every((x) => { x.required = true; if (x.type === "text") x.value = x.value.trim(); return x.reportValidity(); });
+
 /** 加進準備送出的改動；同一個東西改第二次就取代前一次 */
 function addOp(op, quiet = false) {
   const key = (o) => [o.op, o.space_id, o.chore_type_id, o.treat_id, o.member_id, o.op === "space_add" || o.op === "chore_add" || o.op === "treat_add" ? o.name : ""].join("|");
@@ -2311,14 +2314,16 @@ document.addEventListener("click", async (e) => {
   else if (b.hasAttribute("data-a2hs-later")) { localStorage.setItem("a2hs", "later"); renderBanner(); }
   // 主人：加入改動
   else if (b.id === "hs-add") {
+    if (!filled($("#hs-name"), $("#hs-total"))) return;
     const total = Number($("#hs-total").value), when = $("#hs-when")?.value === "this" ? "this" : undefined, old = S.house.total_rent;
     if (total !== old && total > 0 && $("#hs-scale").checked)   // 總租金變了：房間照比例先算好，草稿裡看得到、可以拿掉
       for (const r of S.spaces.filter((x) => x.kind === "private" && x.outside == null)) addOp({ op: "space", space_id: r.space_id, private_rent: Math.round(r.private_rent * total / old), when }, true);
     addOp({ op: "house", name: $("#hs-name").value.trim(), total_rent: total, when });
   }
   else if (b.dataset.saveRent) {
-    const v = document.querySelector(`.rent-input[data-space="${b.dataset.saveRent}"]`).value;
-    addOp({ op: "space", space_id: Number(b.dataset.saveRent), private_rent: Number(v), when: $("#hs-when")?.value === "this" ? "this" : undefined });
+    const v = document.querySelector(`.rent-input[data-space="${b.dataset.saveRent}"]`);
+    if (!filled(v)) return;
+    addOp({ op: "space", space_id: Number(b.dataset.saveRent), private_rent: Number(v.value), when: $("#hs-when")?.value === "this" ? "this" : undefined });
   }
   else if (b.dataset.outside) {
     const r = S.spaces.find((x) => x.space_id === Number(b.dataset.outside)), when = $("#hs-when")?.value === "this" ? "this" : undefined;
@@ -2327,9 +2332,11 @@ document.addEventListener("click", async (e) => {
     if (data) addOp({ op: "space", space_id: r.space_id, outside: Number(data.get("x")), when });
   }
   else if (b.id === "sp-add") {
+    if (!filled($("#sp-name"), $("#sp-rent"))) return;
     addOp({ op: "space_add", name: $("#sp-name").value.trim(), kind: "private", private_rent: Number($("#sp-rent").value) });
   }
   else if (b.id === "set-add") {
+    if (!filled($("#set-floor"), $("#set-notice"), $("#set-pd"))) return;
     // 只送有改的欄位；草稿裡已經有一項「設定」就合併
     const cur = S.current_setting, o = { op: "setting" };
     const usage = $("#set-usage").checked, floor = Number($("#set-floor").value) / 100, nd = Number($("#set-notice").value), pd = Number($("#set-pd").value);
@@ -2358,7 +2365,7 @@ document.addEventListener("click", async (e) => {
     act(() => post(`${BASE}/proposals`, { ops: [{ op: "chore_retire", chore_type_id: Number(b.dataset.retire) }] }),
       (r) => (r.status === "applied" ? t("appliedNow") : t("sentForApproval")));
   }
-  else if (b.id === "tr-add") addOp({ op: "treat_add", name: $("#tr-name").value.trim(), unit: $("#tr-unit").value.trim(), price: Number($("#tr-price").value) });
+  else if (b.id === "tr-add") filled($("#tr-name"), $("#tr-unit"), $("#tr-price")) && addOp({ op: "treat_add", name: $("#tr-name").value.trim(), unit: $("#tr-unit").value.trim(), price: Number($("#tr-price").value) });
   else if (b.dataset.untreat) addOp({ op: "treat_remove", treat_id: Number(b.dataset.untreat) });
   else if (b.id === "mo-self") {
     const last = $("#mo-self-date").value;
