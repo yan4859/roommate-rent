@@ -21,6 +21,7 @@ The card updates itself, both the system and Roommate Rent. To change settings, 
 You need 64-bit Raspberry Pi OS, Debian or Ubuntu. A Raspberry Pi 4 with 1 GB of memory is plenty; the server uses about 60 MB.
 
 ```bash
+sudo apt install -y git
 git clone https://github.com/yan4859/roommate-rent.git
 cd roommate-rent
 sudo ./selfhost/install-linux.sh

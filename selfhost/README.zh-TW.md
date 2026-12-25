@@ -21,6 +21,7 @@
 需要：64 位元的 Raspberry Pi OS 或 Debian／Ubuntu（Pi 4 1GB 就夠，伺服器約用 50–60MB 記憶體）。
 
 ```bash
+sudo apt install -y git
 git clone https://github.com/yan4859/roommate-rent.git
 cd roommate-rent
 sudo ./selfhost/install-linux.sh
