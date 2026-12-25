@@ -1,0 +1,11 @@
+[Unit]
+Description=Roommate Rent: read settings from the SD card
+RequiresMountsFor=/boot/firmware
+Before=roommate-rent.service getty@tty1.service
+
+[Service]
+Type=oneshot
+ExecStart=/opt/roommate-rent/boot-config.sh
+
+[Install]
+WantedBy=multi-user.target

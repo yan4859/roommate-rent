@@ -1,0 +1,32 @@
+{
+  // 合租帳本：Cloudflare Workers + D1。自己部署一份：README 的「Deploy to Cloudflare」按鈕，或 npm run deploy。
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "roommate-rent",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-01",
+  "assets": {
+    "directory": "./public",
+    "binding": "ASSETS",
+    "not_found_handling": "single-page-application",
+    "run_worker_first": ["/api/*"]
+  },
+  "d1_databases": [
+    { "binding": "DB", "database_name": "roommate-rent", "migrations_dir": "migrations" }
+  ],
+  "triggers": { "crons": ["*/15 * * * *"] },
+  "observability": { "enabled": true },
+  "vars": {
+    // 幾天沒人打開就自動刪掉那個家；0 = 不自動刪
+    "TRIAL_DAYS": "0",
+    // 一天最多開幾個新的家、整站最多幾個家；0 = 不限
+    "MAX_NEW_HOUSES_PER_DAY": "0",
+    "MAX_HOUSES": "0",
+    // 相簿：每人幾張（720p 一張約 100–300 KB）；MAX_PHOTO_MB = 整站總量上限，0 = 不限
+    "PHOTOS_PER_PERSON": "50",
+    "MAX_PHOTO_MB": "0",
+    // off = 不收照片（讓陌生人用的公開網站建議關掉：別人傳的東西會存在你的帳號裡）
+    "PHOTOS": "on",
+    // 一天最多開幾個「一鍵試玩」的家（7 天後自動刪）；0 = 不限
+    "MAX_DEMOS_PER_DAY": "0"
+  }
+}

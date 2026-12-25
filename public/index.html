@@ -1,0 +1,96 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="description" content="室友合租帳本：月初照原價繳房租，誰做家事就累積分數，月底少做的付給多做的。可以放在 Cloudflare 或自己的電腦、樹莓派。Roommate Rent: pay rent as agreed, earn points for chores, settle up at month end. Free and open source; host it on Cloudflare or your own computer.">
+<meta name="robots" content="noindex">
+<title>合租帳本</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=LXGW+WenKai+TC:wght@400;700&display=swap">
+<link rel="stylesheet" href="/style.css">
+<meta name="theme-color" content="#fafbfc">
+<link rel="icon" href="/icon-192.png">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="合租帳本">
+</head>
+<body>
+<div id="landing" hidden></div>
+
+<div id="app" hidden>
+  <header class="top">
+    <a class="brand" href="/" id="home-link">
+      <div class="brand-mark" id="brand-mark"></div>
+      <div>
+        <div class="brand-name" id="house-name"></div>
+        <div class="brand-sub" id="house-sub"></div>
+      </div>
+    </a>
+    <div class="me">
+      <div id="me-box"></div>
+      <button class="lang-btn" data-lang id="lang-btn"></button>
+    </div>
+  </header>
+
+  <nav class="tabs" id="tabs">
+    <button data-tab="chores" class="on"></button>
+    <button data-tab="presence"></button>
+    <button data-tab="review"></button>
+    <button data-tab="settle"></button>
+    <button data-tab="photos"></button>
+    <button data-tab="settings"></button>
+  </nav>
+
+  <main>
+    <div id="banner"></div>
+    <section id="tab-chores" class="tab on"></section>
+    <section id="tab-presence" class="tab"></section>
+    <section id="tab-review" class="tab"></section>
+    <section id="tab-settle" class="tab"></section>
+    <section id="tab-photos" class="tab"></section>
+    <section id="tab-settings" class="tab"></section>
+    <section id="tab-join" class="tab"></section>
+  </main>
+</div>
+
+<dialog id="ask-dialog"><form method="dialog" class="sheet" id="ask-form">
+  <p id="ask-msg"></p>
+  <div id="ask-extra"></div>
+  <div class="actions"><button value="cancel" class="ghost" id="ask-cancel"></button><button value="ok" class="primary" id="ask-ok"></button></div>
+</form></dialog>
+<dialog id="who-dialog"><div class="sheet" id="who-body"></div></dialog>
+<dialog id="photo-dialog" class="photo"><div id="photo-body"></div></dialog>
+
+<dialog id="job-dialog"><form method="dialog" id="job-form"></form></dialog>
+<dialog id="mess-dialog"><form method="dialog" id="mess-form"></form></dialog>
+<dialog id="done-dialog">
+  <form method="dialog" id="done-form">
+    <h3 id="done-title"></h3>
+    <p class="muted" id="done-sub"></p>
+    <div id="sl-wrap" hidden></div>
+    <div id="for-wrap" class="field-block" hidden><div class="small" id="for-label"></div><div id="for-list" class="check-list"></div></div>
+    <div id="with-wrap" class="field-block" hidden></div>
+    <div id="mess-wrap" class="field-block" hidden></div>
+    <div id="photo-wrap" class="field-block" hidden>
+      <div class="small" id="photo-label"></div>
+      <label class="file-row"><span id="ph0-l"></span><span class="ghost btn pick" data-pick-label></span><span class="muted small pick-name" id="ph0-name"></span><input type="file" id="ph0" class="vh" accept="image/*"></label>
+      <label class="file-row"><span id="ph1-l"></span><span class="ghost btn pick" data-pick-label></span><span class="muted small pick-name" id="ph1-name"></span><input type="file" id="ph1" class="vh" accept="image/*"></label>
+      <div class="muted small" id="photo-hint"></div>
+    </div>
+    <label class="check"><input type="checkbox" name="is_outsourced"> <span id="out-label"></span></label>
+    <input type="text" name="note" id="note-input" maxlength="200">
+    <div class="actions">
+      <button value="cancel" class="ghost" id="done-cancel"></button>
+      <button value="ok" class="primary" id="done-ok"></button>
+    </div>
+  </form>
+</dialog>
+
+<div id="toast" class="toast" role="status" aria-live="polite"></div>
+<script src="/i18n.js"></script>
+<script src="/app.js"></script>
+</body>
+</html>

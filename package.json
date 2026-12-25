@@ -1,0 +1,24 @@
+{
+  "name": "roommate-rent",
+  "version": "0.1.0",
+  "description": "Split rent fairly by chores",
+  "private": true,
+  "engines": {
+    "node": ">=24"
+  },
+  "type": "module",
+  "scripts": {
+    "dev": "wrangler dev",
+    "test": "node test/ledger.ts && node test/trade.ts && node test/run.ts && BACKEND=node node test/run.ts",
+    "test:year": "node test/year.ts",
+    "start": "node selfhost/server.ts",
+    "deploy": "wrangler d1 migrations apply DB --remote && wrangler deploy",
+    "typecheck": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^5.20261223.1",
+    "miniflare": "^5.20261217.1",
+    "typescript": "^7.1.2",
+    "wrangler": "^4.50.0"
+  }
+}
