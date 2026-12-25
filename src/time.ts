@@ -21,15 +21,25 @@ export function validTz(tz: string): boolean {
 
 export type Parts = { y: number; m: number; d: number; hh: number; mm: number; ss: number };
 
-export function parts(tz: string, t: number): Parts {
-  const p: Record<string, number> = {};
-  for (const x of fmt(tz).formatToParts(new Date(t * 1000))) if (x.type !== "literal") p[x.type] = Number(x.value);
-  return { y: p.year, m: p.month, d: p.day, hh: p.hour, mm: p.minute, ss: p.second };
+// 某個時區跟 UTC 差幾秒。問 Intl 很慢（打開一次網頁要換算幾百個時間），而時差只會在整刻鐘的時候變，所以每 15 分鐘記一個答案
+const offCache = new Map<string, Map<number, number>>();
+function offset(tz: string, t: number): number {
+  let c = offCache.get(tz);
+  if (!c || c.size > 20_000) offCache.set(tz, c = new Map());
+  const q = Math.floor(t / 900);
+  let o = c.get(q);
+  if (o == null) {
+    const p: Record<string, number> = {};
+    for (const x of fmt(tz).formatToParts(new Date(q * 900_000))) if (x.type !== "literal") p[x.type] = Number(x.value);
+    o = Date.UTC(p.year, p.month - 1, p.day, p.hour, p.minute, p.second) / 1000 - q * 900;
+    c.set(q, o);
+  }
+  return o;
 }
 
-function offset(tz: string, t: number): number {
-  const p = parts(tz, t);
-  return Date.UTC(p.y, p.m - 1, p.d, p.hh, p.mm, p.ss) / 1000 - t;
+export function parts(tz: string, t: number): Parts {
+  const d = new Date((Math.floor(t) + offset(tz, t)) * 1000);
+  return { y: d.getUTCFullYear(), m: d.getUTCMonth() + 1, d: d.getUTCDate(), hh: d.getUTCHours(), mm: d.getUTCMinutes(), ss: d.getUTCSeconds() };
 }
 
 /** 家的時區裡的某個時間 → Unix 秒 */

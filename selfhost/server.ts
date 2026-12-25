@@ -24,6 +24,7 @@
 
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { mkdir, readdir, readFile, rename, rm, stat } from "node:fs/promises";
+import { readFileSync } from "node:fs";
 import { networkInterfaces } from "node:os";
 import { dirname, extname, join, normalize, sep } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -65,6 +66,10 @@ const TYPES: Record<string, string> = {
   ".json": "application/json", ".svg": "image/svg+xml", ".png": "image/png", ".ico": "image/x-icon", ".webmanifest": "application/manifest+json",
 };
 
+/** 安全標頭：跟 Cloudflare 用同一份 public/_headers（只有「每一頁」那一段） */
+const PAGE_HEADERS = Object.fromEntries(readFileSync(join(PUBLIC, "_headers"), "utf8").split("\n")
+  .map((l) => l.match(/^\s+([\w-]+):\s*(.+)$/)).filter((x) => x !== null).map((x) => [x[1].toLowerCase(), x[2].trim()]));
+
 async function readBody(req: IncomingMessage, max = 4_000_000): Promise<Buffer> {
   const chunks: Buffer[] = [];
   let n = 0;
@@ -96,7 +101,7 @@ async function api(req: IncomingMessage, res: ServerResponse) {
   if (process.env.TRUST_PROXY !== "1") headers.delete("x-forwarded-proto");
   const method = req.method || "GET";
   const body = method === "GET" || method === "HEAD" ? undefined : await readBody(req);
-  const r = await handle(new Request(`http://${req.headers.host || "localhost"}${req.url}`, { method, headers, body }), env, await nowSec());
+  const r = await handle(new Request(`http://${/^[\w.:[\]-]+$/.test(req.headers.host ?? "") ? req.headers.host : "localhost"}${req.url}`, { method, headers, body }), env, await nowSec());
   const out: Record<string, string | string[]> = {};
   r.headers.forEach((v, k) => { if (k !== "set-cookie") out[k] = v; });
   const cookies = r.headers.getSetCookie();
@@ -107,18 +112,22 @@ async function api(req: IncomingMessage, res: ServerResponse) {
 
 async function file(path: string, res: ServerResponse) {
   // 跟 Cloudflare 的設定一樣：找不到的網址（例如 /h/<代碼>）都回首頁，由網頁自己決定要顯示什麼
-  let p = normalize(join(PUBLIC, decodeURIComponent(path)));
+  let name = "/";
+  try { name = decodeURIComponent(path); } catch { /* 網址裡有壞掉的 %：當成找不到，回首頁 */ }
+  let p = normalize(join(PUBLIC, name.replaceAll("\0", "")));
   if (!p.startsWith(PUBLIC + sep) && p !== PUBLIC) p = join(PUBLIC, "index.html");
   const s = await stat(p).catch(() => null);
   if (!s || s.isDirectory()) p = join(PUBLIC, "index.html");
   const type = TYPES[extname(p)] ?? "application/octet-stream";
-  res.writeHead(200, { "content-type": type, "cache-control": "no-cache", "x-content-type-options": "nosniff" });
+  res.writeHead(200, { "content-type": type, "cache-control": "no-cache", ...PAGE_HEADERS });
   res.end(await readFile(p));
 }
 
 const server = createServer(async (req, res) => {
   try {
-    const path = new URL(req.url || "/", "http://x").pathname;
+    if (!["GET", "HEAD", "POST", "DELETE", "OPTIONS"].includes(req.method ?? "")) { res.writeHead(405); res.end(); return; }
+    req.url = (req.url || "/").replace(/^https?:\/\/[^/]*/i, "").replace(/^(?!\/)/, "/");   // 有些代理會送整串網址
+    const path = req.url.split(/[?#]/)[0];
     if (path.startsWith("/api/")) await api(req, res);
     else await file(path, res);
   } catch (e: any) {

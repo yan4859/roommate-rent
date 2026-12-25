@@ -107,9 +107,11 @@ export async function createJob(db: Db, h: HouseRow, me: Me, b: JobIn, now: numb
   const usual = hist.length ? T.defaults(hist, s).points : null;
   const job = await db.first<{ job_id: number }>(
     `INSERT INTO job (house_id, doer_id, chore_type_id, done_id, title, day, done_at, minutes, difficulty, reluctance, points, usual_points, note, created_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING job_id`,
+     SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+     WHERE ? = 0 OR NOT EXISTS (SELECT 1 FROM job WHERE house_id = ? AND doer_id = ? AND title = ? AND created_at > ? AND withdrawn_at IS NULL) RETURNING job_id`,
     h.house_id, me.member_id, off ? null : Number(b.chore_type_id), b.done_id ?? null, title, day, b.done_at,
-    s.minutes, s.difficulty, s.reluctance, s.points, usual, note, now);
+    s.minutes, s.difficulty, s.reluctance, s.points, usual, note, now, off ? 1 : 0, h.house_id, me.member_id, title, now - 10);
+  if (!job) fail(50115, "你剛剛已經登記過這件家事了");   // 連按：10 秒內同一個人、同一件事只算一筆（清單上的在 completeChore 擋）
   // 超過平常 1.5 倍的要他親自按同意，沉默不算。同一天同一件事對同一個人重複登記的加起來算（不然可以拆成好幾筆小的）
   let limit: number | null = null, before = new Map<number, number>();
   if (!off) {
@@ -315,11 +317,11 @@ export const markSettled = (db: Db, periodId: number, lines: { j: number; p: num
 // ---------------------------------------------------------------- 給畫面看
 
 /**
- * 總覽要的：還沒結算或最近 45 天的交易，每條的狀態、雙方喊過的分數；
+ * 總覽要的：還沒結算的、最近 7 天的交易（結算過的在帳單明細裡看得到；一天到晚重抓，不能越用越大），每條的狀態、雙方喊過的分數；
  * 報價只給喊的人自己看（適應期別人看不到），投票只給總共幾人投了；自己的報價和投了哪邊由 mine() 經 /me 給本人。
  */
 export async function overview(db: Db, h: HouseRow, meId: number | null, now: number) {
-  const since = now - 45 * 86400;
+  const since = now - 7 * 86400;
   const rows = await db.all<{ job: string }>(
     `SELECT json_object('job_id', j.job_id, 'doer_id', j.doer_id, 'chore_type_id', j.chore_type_id, 'title', j.title, 'day', j.day,
        'done_at', j.done_at, 'minutes', j.minutes, 'difficulty', j.difficulty, 'reluctance', j.reluctance, 'points', j.points,
@@ -334,7 +336,7 @@ export async function overview(db: Db, h: HouseRow, meId: number | null, now: nu
           'difficulty', o.difficulty, 'reluctance', o.reluctance, 'points', o.points, 'at', o.at,
           'quote', CASE WHEN o.by_id = ? THEN o.quote END)) FROM job_offer o WHERE o.job_id = j.job_id)) AS job
      FROM job j WHERE j.house_id = ? AND (j.created_at >= ? OR EXISTS (SELECT 1 FROM job_line l WHERE l.job_id = j.job_id AND l.settled_in IS NULL AND l.state <> 'withdrawn'))
-     ORDER BY j.done_at DESC LIMIT 200`, meId ?? -1, meId ?? -1, h.house_id, since);
+     ORDER BY j.done_at DESC LIMIT 100`, meId ?? -1, meId ?? -1, h.house_id, since);
   return rows.map((r) => {
     const j = JSON.parse(r.job);
     j.lines = JSON.parse(typeof j.lines === "string" ? j.lines : JSON.stringify(j.lines));
@@ -345,6 +347,7 @@ export async function overview(db: Db, h: HouseRow, meId: number | null, now: nu
       const e = T.extremes(os);
       l.doer_min = e.doerMin; l.payer_max = e.payerMax;
     }
+    for (const x of [j, ...j.lines, ...j.offers]) for (const k in x) if (x[k] === null) delete x[k];   // 空的欄位不送
     return j;
   });
 }

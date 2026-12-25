@@ -6,6 +6,7 @@ import { hashCode, isCode, newHouseCode, newMemberCode, normalizeCode } from "./
 import { listProposals } from "./govern.ts";
 import * as P from "./photos.ts";
 import * as B from "./books.ts";
+import * as L from "./ledger.ts";
 import * as M from "./mess.ts";
 import * as J from "./jobs.ts";
 import * as T from "./trade.ts";
@@ -451,6 +452,7 @@ export async function exportHouse(db: Db, h: House, now: number) {
     house: { name: h.name, total_rent: h.total_rent, start_month: h.start_month, tz: h.tz,
              ledger_from: (h as any).ledger_from ?? null, collector_id: (h as any).collector_id ?? null, dissolve_on: (h as any).dissolve_on ?? null,
              price_suggested: (h as any).price_suggested ?? null, price_fix_at: (h as any).price_fix_at ?? null,
+             fund_with: (h as any).fund_with ?? null, dissolve_auto: (h as any).dissolve_auto ?? 0, reissue: (h as any).reissue ?? 0,
              presence_purged_before: h.presence_purged_before, created_at: h.created_at,
              owner_member: (await db.first<{ o: number | null }>(`SELECT owner_id AS o FROM house WHERE house_id = ?`, h.house_id))!.o },
   };
@@ -458,7 +460,8 @@ export async function exportHouse(db: Db, h: House, now: number) {
     const rows = ANONYMOUS.has(t) ? [] : await db.all(`SELECT * FROM ${t} WHERE ${where(h.house_id)}`);
     if (t === "job_offer") for (const r of rows as any[]) r.quote = null;            // 適應期的報價只有本人看得到
     if (t === "presence_daily") for (const r of rows as any[]) delete r.common_sec;   // 計算欄位，匯入時自動算
-    if (t === "period") for (const r of rows as any[]) delete r.carry;               // 接著算用的，裡面是這裡的編號；匯入後重算
+    // 接著算用的存檔：只有最後一次結算的用得到
+    if (t === "period") { const last = (rows as any[]).filter((r) => r.settled_at != null).sort((a, b) => (a.start_day < b.start_day ? 1 : -1))[0]; for (const r of rows as any[]) if (r !== last) delete r.carry; }
     if (t === "member") for (const r of rows as any[]) delete r.code_hash;            // 代碼不跟著匯出檔走
     out[t] = rows;
   }
@@ -499,7 +502,7 @@ const COLS: Record<string, [string, string?, string?][]> = {
   guest: [["guest_id", "guest"], ["host_id", "member"], ["day"], ["count"], ["registered_by", "member"], ["denied_at"], ["created_at"]],
   guest_rule: [["rule_id", "guest_rule"], ["host_id", "member"], ["weekday"], ["count"], ["from_day"], ["to_day"]],
   chore_rev: [["chore_type_id", "chore_type"], ["from_day"], ["full_points"], ["interval_days"], ["sharers"]],
-  period: [["period_id", "period"], ["house_id", "house"], ["start_day"], ["end_day"], ["settled_at"], ["fund_after"]],
+  period: [["period_id", "period"], ["house_id", "house"], ["start_day"], ["end_day"], ["settled_at"], ["fund_after"], ["price"], ["carry"]],
   bill_line: [["period_id", "period"], ["member_id", "member"], ["base"], ["layer1"], ["layer2"], ["mess"], ["trueup"], ["refund"], ["total"],
     ["cash"], ["detail"], ["paid_at"], ["paid_method"], ["marked_by", "member"]],
   job: [["job_id", "job"], ["house_id", "house"], ["doer_id", "member"], ["chore_type_id", "chore_type"], ["done_id", "chore_done"], ["title"],
@@ -527,6 +530,81 @@ const IMPORT_ORDER = ["member", "space", "absence", "house_setting", "treat_item
   "mess", "mess_causer", "mess_vote", "mess_clear", "payment", "leave_note"];
 const ID_COL: Record<string, string> = Object.fromEntries(TABLES.filter((x) => x.id).map((x) => [x.t, x.id!]));
 
+// 匯入的檔案誰都能改，不能相信裡面的任何東西：
+//   編號    全部重編成 1、2、3……（大小順序不變）。參照只能指到檔案自己有的資料，
+//           不然把編號改成負數，加上位移後就會指到別人家的室友和帳單
+//   型別    文字欄位只收文字、其他只收數字（SQLite 的整數欄位也存得進文字，網頁會把它當數字直接顯示）
+//   日期    只收 2000 到 2199 年：排程和結算會一天一天算，寫西元 1 年會算很久
+const TEXT_COLS = new Set(["name", "kind", "unit", "photo_rule", "status", "note", "state", "comment", "place", "direction", "source", "method", "sharers", "detail", "carry",
+  "paid_method", "title", "how", "side", "body", "effective_month", "period_month"]);
+// mess.unit 是例外：一天幾分，是數字
+const DAY_COLS = new Set(["move_in", "move_out", "notice_day", "notice_end", "fixed_from", "day", "from_day", "to_day", "start_day", "end_day"]);
+const okDay = (d: unknown) => isDay(d) && ((d >= "2000-01-01" && d < "2200-01-01") || d === B.NEVER);
+const okTime = (t: unknown) => Number.isSafeInteger(t) && (t as number) > 0 && (t as number) < 1e11;
+const broken = () => fail(50044, "匯出檔的內容不完整或被改過，沒辦法匯入");
+
+const items = (xs: unknown) => (Array.isArray(xs) ? xs.filter((x) => x && typeof x === "object") : []) as any[];
+/** 文字欄位裡的編號也要加上位移，跟其他欄位一樣 */
+function withOffsets(rows: Record<string, any[]>, max: Record<string, number>): Record<string, any[]> {
+  const up = (x: number | null, kind: string) => (x == null ? null : x + max[kind]);
+  return { ...rows,
+    period: rows.period.map((r) => (r.carry == null ? r : { ...r, carry: JSON.stringify(r.carry.map(([c, ls]: any) =>
+      [c + max.chore_type, ls.map(([d, p, m, s]: any) => [d, p, m, s.map(([id, y]: any) => [id + max.member, y])])])) })),
+    chore_rev: rows.chore_rev.map((r) => (r.sharers == null ? r : { ...r, sharers: JSON.stringify(r.sharers.map((x: number) => x + max.member)) })),
+    bill_line: rows.bill_line.map((r) => (r.detail == null ? r : { ...r, detail: JSON.stringify({ ...r.detail,
+      ...(r.detail.layer2 ? { layer2: items(r.detail.layer2).map((x) => ({ ...x, with: up(x.with, "member"), job: up(x.job, "job") })) } : {}),
+      ...(r.detail.mess ? { mess: items(r.detail.mess).map((x) => ({ ...x, mess: up(x.mess, "mess") })) } : {}) }) })),
+  };
+}
+
+export function cleanImport(data: any): { rows: Record<string, any[]>; member: (x: unknown) => number | null } {
+  const ids: Record<string, Map<number, number>> = {};
+  for (const [t, c] of Object.entries(ID_COL)) {
+    const old = (data[t] as any[]).map((r) => r?.[c]);
+    if (!old.every((x) => Number.isSafeInteger(x)) || new Set(old).size !== old.length) broken();
+    ids[t] = new Map(old.sort((a, b) => a - b).map((x, i) => [x, i + 1]));
+  }
+  const member = (x: unknown) => ids.member.get(x as number) ?? null;
+  const rows: Record<string, any[]> = {};
+  for (const [t, cols] of Object.entries(COLS)) rows[t] = (data[t] as any[]).map((r) => {
+    if (r === null || typeof r !== "object" || Array.isArray(r)) broken();
+    const o: Record<string, any> = {};
+    for (const [c, kind] of t === "member" ? [...cols, ["hold_room", "space"]] : cols) {
+      const v = r[c];
+      if (v == null || kind === "house") continue;   // 缺的欄位：有預設值的用預設值，其他的由資料庫的規則擋
+      if (kind) { if (!ids[kind].has(v)) broken(); o[c] = ids[kind].get(v); }
+      else if (DAY_COLS.has(c)) { if (!okDay(v)) broken(); o[c] = v; }
+      else if (TEXT_COLS.has(c) && !(t === "mess" && c === "unit")) { if (typeof v !== "string") broken(); o[c] = v; }
+      else { if (typeof v !== "boolean" && !(typeof v === "number" && Math.abs(v) <= 1e12)) broken(); o[c] = v; }
+    }
+    return o;
+  });
+  // 藏在文字欄位裡的室友編號：分攤某件家事的人、帳單明細裡「跟誰」。沒跟著換的話，搬家後會變成全家分攤，錢就不一樣了
+  const parse = (s: string) => { try { return JSON.parse(s); } catch { return broken(); } };
+  for (const r of rows.chore_rev) if (r.sharers != null) {
+    const xs = parse(r.sharers);
+    if (!Array.isArray(xs)) broken();
+    r.sharers = xs.map(member).filter((x: number | null) => x != null);   // 這兩種匯入時再加位移、轉回文字（withOffsets）
+  }
+  for (const r of rows.bill_line) if (r.detail != null) {
+    const d = parse(r.detail);
+    if (d === null || typeof d !== "object" || Array.isArray(d)) broken();
+    for (const x of items(d.layer2)) { x.with = member(x.with); x.job = ids.job.get(x.job) ?? null; }
+    for (const x of items(d.mess)) x.mess = ids.mess.get(x.mess) ?? null;
+    r.detail = d;
+  }
+  for (const r of rows.period) if (r.carry != null) {   // 接著算的存檔：[家事, [[哪天, 分數, 錢, [[室友, 分數]…]]…]]…
+    const num = (x: unknown) => typeof x === "number" && Math.abs(x) <= 1e12, xs = parse(r.carry);
+    if (r.settled_at == null || !Array.isArray(xs) || !xs.every((c) => Array.isArray(c) && ids.chore_type.has(c[0]) && Array.isArray(c[1]) && c[1].every((l: any) => Array.isArray(l)
+      && (l[0] === L.OLD || okDay(l[0])) && num(l[1]) && num(l[2]) && Array.isArray(l[3]) && l[3].every((y: any) => Array.isArray(y) && ids.member.has(y[0]) && num(y[1]))))) broken();
+    r.carry = xs.map(([c, ls]: any) => [ids.chore_type.get(c), ls.map(([d, p, m, s]: any) => [d, p, m, s.map(([id, y]: any) => [member(id), y])])]);
+  }
+  // 期要一期接一期，結算過的在前面，還沒結算的最多一期
+  const ps = [...rows.period].sort((a, b) => (a.start_day < b.start_day ? -1 : 1));
+  if (ps.some((p, i) => (i && p.start_day !== ps[i - 1].end_day) || (p.settled_at == null && i < ps.length - 1))) broken();
+  return { rows, member };
+}
+
 /** 舊版（4 以前）的檔案，照 0008 的方式補：輪到誰回應、當成已經看到（期限不變）、回報髒亂的人自己那一票 */
 function fillWait(data: any) {
   const by = new Map((data.mess as any[]).map((m) => [m.mess_id, m]));
@@ -548,7 +626,7 @@ export async function importHouse(db: Db, data: any, now: number, opt: { codes?:
   if (data?.format === "roommate-rent" && Number.isInteger(data?.version) && data.version > EXPORT_VERSION)
     fail(50046, "這個檔案是比較新的版本匯出的，請先把這裡的程式更新到最新版再匯入");
   if (data?.format !== "roommate-rent" || ![1, 2, 3, 4, 5, 6].includes(data?.version) || !data?.house) fail(50040, "這不是合租帳本匯出的檔案");
-  const hs = data.house;
+  const hs = data.house, version = data.version as number;
   if (!isMonth(hs.start_month) || !validTz(hs.tz ?? "Asia/Taipei") || !(Number.isInteger(Number(hs.total_rent)) && Number(hs.total_rent) > 0))
     fail(50041, "匯出檔裡的家資料不完整");
   // 0003、0005 才有的表：舊匯出檔沒有，當成空的（0005 的設定版本等等匯入後補）
@@ -558,7 +636,9 @@ export async function importHouse(db: Db, data: any, now: number, opt: { codes?:
   for (const t of LATER) if (data[t] == null) data[t] = [];
   for (const t of Object.keys(COLS)) if (!Array.isArray(data[t])) fail(50041, `匯出檔少了 ${t}`);
   if ((data.member as any[]).length > 50) fail(50042, "室友人數太多");
-  if (data.version < 5) fillWait(data);
+  const safe = cleanImport(data), ownerNew = safe.member(hs.owner_member);
+  data = safe.rows;
+  if (version < 5) fillWait(data);
   // 繳清了但沒有付款紀錄的帳單（0009 以前標記的、試玩的家）：補一筆「收到了」。沒補的話，之後記任何一筆付款都會把它改回沒繳
   const has = new Set((data.payment as any[]).filter((y) => y.kind === "bill" && y.voided_at == null).map((y) => `${y.period_id}:${y.member_id}`));
   let pid = Math.max(0, ...(data.payment as any[]).map((y) => Number(y.payment_id) || 0));
@@ -578,7 +658,8 @@ export async function importHouse(db: Db, data: any, now: number, opt: { codes?:
       `INSERT INTO house (house_id, token, name, total_rent, start_month, tz, presence_purged_before, created_at, last_active_at)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       newHid, token, String(hs.name ?? "匯入的家").slice(0, 50), Number(hs.total_rent), hs.start_month, hs.tz ?? "Asia/Taipei",
-      isDay(hs.presence_purged_before) ? hs.presence_purged_before : null, Number(hs.created_at) || now, now)];
+      okDay(hs.presence_purged_before) ? hs.presence_purged_before : null, okTime(hs.created_at) ? hs.created_at : now, now)];
+    const put = withOffsets(data, maxes!);
     for (const t of IMPORT_ORDER) {
       if (!data[t].length) continue;   // 空的表不用送（D1 一次請求的查詢數有上限）
       const cols = COLS[t];
@@ -589,13 +670,13 @@ export async function importHouse(db: Db, data: any, now: number, opt: { codes?:
         return x;
       });
       stmts.push(db.prep(`INSERT INTO ${t} (${cols.map((c) => c[0]).join(", ")}) SELECT ${sel.join(", ")} FROM json_each(?)`,
-        JSON.stringify(data[t])));
+        JSON.stringify(put[t])));
     }
     const today = dayOf(hs.tz ?? "Asia/Taipei", now);
-    const v1 = data.version === 1;
+    const v1 = version === 1;
     stmts.push(db.prep(`UPDATE house SET ledger_from = ?, dissolve_on = ?, price_suggested = ?, price_fix_at = ? WHERE house_id = ?`,
-      !v1 && isDay(hs.ledger_from) ? hs.ledger_from : today, !v1 && isDay(hs.dissolve_on) ? hs.dissolve_on : null,
-      Number(hs.price_suggested) > 0 ? Number(hs.price_suggested) : null, Number.isInteger(hs.price_fix_at) ? hs.price_fix_at : null, newHid));
+      !v1 && okDay(hs.ledger_from) ? hs.ledger_from : today, !v1 && okDay(hs.dissolve_on) ? hs.dissolve_on : null,
+      hs.price_suggested > 0 && hs.price_suggested < 1e9 ? Number(hs.price_suggested) : null, okTime(hs.price_fix_at) ? hs.price_fix_at : null, newHid));
     for (const m of data.member as any[]) if (m.hold_room != null)
       stmts.push(db.prep(`UPDATE member SET hold_room = ? WHERE member_id = ?`, Number(m.hold_room) + maxes!.space, Number(m.member_id) + maxes!.member));
     if (v1) {   // 舊版匯出檔：照 0005 的方式補設定版本、房間租金、誰住哪間、家事分數
@@ -609,12 +690,14 @@ export async function importHouse(db: Db, data: any, now: number, opt: { codes?:
           FROM chore_type c WHERE c.house_id = ?`, today, newHid));
     }
     // 匯出檔不含任何人的代碼：匯入後每位室友第一次打開時自己領新代碼
-    const ownerOld = Number(hs.owner_member);
-    if (Number.isInteger(ownerOld) && ownerOld > 0 && (data.member as any[]).some((m) => m.member_id === ownerOld && !m.move_out))
-      stmts.push(db.prep(`UPDATE house SET owner_id = ? WHERE house_id = ?`, ownerOld + maxes!.member, newHid));
+    // 家主、代收人照檔案的：就算剛搬走，換人和「基金還在他手上」都由平常的規則接著處理（govern.ts due）
+    if (ownerNew != null) stmts.push(db.prep(`UPDATE house SET owner_id = ? WHERE house_id = ?`, ownerNew + maxes!.member, newHid));
     else stmts.push(db.prep(`UPDATE house SET owner_id = (SELECT member_id FROM member WHERE house_id = ? AND move_out IS NULL
                               ORDER BY move_in, member_id LIMIT 1) WHERE house_id = ?`, newHid, newHid));
-    stmts.push(db.prep(`UPDATE house SET collector_id = owner_id, demo_at = ? WHERE house_id = ?`, opt.demo ? now : null, newHid));   // 匯入的家：代收人先設成主人
+    // 舊檔案沒記代收人的，先設成主人
+    const coll = safe.member(hs.collector_id), fund = safe.member(hs.fund_with);
+    stmts.push(db.prep(`UPDATE house SET collector_id = COALESCE(?, owner_id), fund_with = ?, dissolve_auto = ?, reissue = ?, demo_at = ? WHERE house_id = ?`,
+      coll == null ? null : coll + maxes!.member, fund == null ? null : fund + maxes!.member, hs.dissolve_auto ? 1 : 0, hs.reissue ? 1 : 0, opt.demo ? now : null, newHid));
     if (opt.codes) stmts.push(db.prep(`UPDATE member SET code_hash = (SELECT json_extract(x.value, '$.hash') FROM json_each(?) x
       WHERE json_extract(x.value, '$.id') + ? = member.member_id) WHERE house_id = ?`, JSON.stringify(opt.codes), maxes!.member, newHid));
     try {

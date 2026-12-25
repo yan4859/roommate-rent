@@ -18,9 +18,12 @@
 //   9. 繳清的帳單 = 收到的錢加起來；墊的錢不超過缺口
 //  10. 解散後基金剛好退光，每個人結清後刪得掉
 //  11. 沒有任何動作讓伺服器出錯（規則不允許的回錯誤碼可以）
+//  12. 匯出、搬到另一個已經有別人的資料庫、再住兩個月：每張帳單、基金、付款、代收人都跟沒搬的一樣
 
 import { spawn } from "node:child_process";
-import { availableParallelism } from "node:os";
+import { rmSync } from "node:fs";
+import { availableParallelism, tmpdir } from "node:os";
+import { join } from "node:path";
 import { AppError, Db } from "../src/db.ts";
 import * as B from "../src/books.ts";
 import * as G from "../src/govern.ts";
@@ -203,15 +206,71 @@ async function runHouse(seed: number, stat: Stat) {
     }
   };
 
+  // ---- 搬家：匯出再匯入，跟「沒搬、照樣住下去」的比
+  const books = async (x: Db, id: number) => {
+    const who = new Map((await x.all<{ member_id: number; name: string }>(`SELECT member_id, name FROM member WHERE house_id = ?`, id)).map((m) => [m.member_id, m.name]));
+    const nm = (v: number | null) => (v == null ? null : who.get(v) ?? `不是這個家的人 ${v}`);
+    const h = (await x.first<any>(`SELECT * FROM house WHERE house_id = ?`, id))!;
+    const out: string[] = [JSON.stringify(["家", nm(h.owner_id), nm(h.collector_id), nm(h.fund_with), h.dissolve_on, h.dissolve_auto, h.price_suggested, h.price_fix_at])];
+    for (const p of await x.all<any>(`SELECT * FROM period WHERE house_id = ? ORDER BY start_day`, id)) {
+      out.push(JSON.stringify(["期", p.start_day, p.end_day, p.settled_at == null, p.fund_after]));
+      for (const b of await x.all<any>(`SELECT * FROM bill_line WHERE period_id = ? ORDER BY member_id`, p.period_id)) {
+        const d = JSON.parse(b.detail);
+        for (const y of d.layer2 ?? []) y.with = nm(y.with);
+        for (const y of d.mess ?? []) delete y.mess;
+        out.push(JSON.stringify(["帳單", p.start_day, nm(b.member_id), b.base, b.layer1, b.layer2, b.mess, b.trueup, b.refund, b.total, b.paid_at != null, d]));
+      }
+      for (const y of await x.all<any>(`SELECT * FROM payment WHERE period_id = ? AND voided_at IS NULL ORDER BY member_id, payment_id`, p.period_id))
+        out.push(JSON.stringify(["付款", p.start_day, nm(y.member_id), y.kind, y.amount, y.confirmed_at != null]));
+    }
+    return out;
+  };
+  const move = async () => {
+    for (let i = 0; i < 3; i++) await open();
+    if (!await db.first(`SELECT 1 AS x FROM member WHERE house_id = ? AND (move_out IS NULL OR move_out > ?)`, hid, dayOf(TZ, now))) return;   // 都搬走了
+    const file = JSON.parse(JSON.stringify(await H.exportHouse(db, await house(), now)));
+    // 沒搬的：整個資料庫複製一份。照說明，匿名的評分、投票、報價和還沒結束的提案不會跟著搬，所以這份也拿掉
+    const path = join(tmpdir(), `rr-year-${process.pid}-${seed}.sqlite`);
+    rmSync(path, { force: true });
+    local.backup(path);
+    const stay = new LocalD1(path), a = new Db(asD1(stay));
+    for (const t of ["chore_rating", "job_vote", "mess_vote", "mess_clear"]) await a.run(`DELETE FROM ${t}`);
+    await a.run(`UPDATE job_offer SET quote = NULL`);
+    await a.run(`UPDATE proposal SET status = 'withdrawn', closed_at = ? WHERE status = 'open'`, now);
+    // 搬過去的：那邊已經有別的家，編號一定不一樣
+    const there = new LocalD1(":memory:");
+    there.migrate(MIG);
+    const b = new Db(asD1(there));
+    for (let i = 0; i <= seed % 3; i++) await H.createHouse(b, { name: "鄰居" + i, total_rent: 9000, me: "鄰", tz: TZ, rooms: [{ name: "A", rent: 3000, mine: true }, { name: "B", rent: 3000 }] }, now);
+    const { token } = await H.importHouse(b, file, now), hb = (await b.first<{ house_id: number }>(`SELECT house_id FROM house WHERE token = ?`, token))!.house_id;
+    let t = now;
+    for (let k = 0; k < 5; k++, t += 15 * 86400) {
+      for (const [x, id] of [[a, hid], [b, hb]] as const) for (let i = 0; i < 4; i++) {
+        const h = (await x.first<B.HouseRow>(`SELECT * FROM house WHERE house_id = ?`, id))!;
+        while (await G.due(x, h, t));
+        await H.overview(x, h, t, env as any);
+      }
+      const p = await books(a, hid), q = await books(b, hb);
+      const at = p.findIndex((y, i) => y !== q[i]);
+      if (at >= 0 || p.length !== q.length) bad(`${dayOf(TZ, now)} 搬家，住到 ${dayOf(TZ, t)} 時不一樣了\n    沒搬 ${p[at] ?? p.length}\n    搬了 ${q[at] ?? q.length}`);
+    }
+    if (alarm) { const x = alarm; alarm = null; bad(x); }
+    stay.close(); there.close();
+    for (const s of ["", "-wal", "-shm"]) rmSync(path + s, { force: true });
+    stat["搬家"] = (stat["搬家"] ?? 0) + 1;
+  };
+
   // ---- 一天一天過
   const end = addDays(from, 366);
   let skipUntil = "", ended = false;
+  const moves = new Set([addDays(from, 40 + seed % 50), addDays(from, 150 + seed % 190)]);   // 搬兩次；不用 r，舊種子跑出來才跟以前一樣
   for (let d = addDays(from, r.p(0.5) ? 0 : 1); d < end; d = addDays(d, 1)) {
     if (ended) break;
     if (d < skipUntil) continue;
     if (r.p(0.006)) skipUntil = addDays(d, r.int(5, 75));   // 好一陣子沒人打開
     now = Math.max(now + 60, dayStart(TZ, d) + r.int(0, 3) * 3600);
     if (r.p(0.35)) await open();
+    if (moves.has(d)) await move();
     if (r.p(0.05)) await R.purgePresence(db, await house(), now);   // 超過 7 天的進出紀錄算成每日時數後刪掉
     for (let k = r.int(0, 5); k > 0; k--) {
       now += r.int(60, 4 * 3600);

@@ -23,6 +23,8 @@ jobs:
             run: node test/run.ts
           - name: Rules on self-hosted SQLite
             run: BACKEND=node node test/run.ts
+          - name: Tampered files, strangers, garbage and double taps
+            run: node test/abuse.ts && BACKEND=node node test/abuse.ts
           - name: Automatic updates, broken versions and power cuts
             run: node test/update.ts
           - name: Random homes, one year each

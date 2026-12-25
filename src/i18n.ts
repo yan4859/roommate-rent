@@ -81,6 +81,10 @@ const EXACT: Record<string, string> = {
   "匯出檔的內容不完整或被改過，沒辦法匯入": "The export file is incomplete or was edited, so it can't be imported",
   "編號不對": "Invalid ID",
   "找不到這個網址": "Page not found",
+  "你剛剛已經記過一樣的金額了；真的有兩筆的話，等幾秒再記一次": "You just recorded the same amount. If there really are two payments, wait a few seconds and record it again",
+  "已經有一個一樣的提案在等大家回應了": "There is already an identical proposal waiting for replies",
+  "你剛剛已經回報過這筆了": "You just reported this one",
+  "這個網站今天的免費用量用完了，資料都還在。台灣時間早上 8 點後就能再用": "This site has used up its free allowance for today. Your data is safe. It works again after 00:00 UTC",
   "伺服器出了點問題，請稍後再試": "Something went wrong on the server. Please try again later",
   // 0005：每天的帳、住戶（people.ts、books.ts）
   "生效日格式不對": "Invalid effective date",

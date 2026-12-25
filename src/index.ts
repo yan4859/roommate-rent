@@ -40,11 +40,14 @@ const redirect = (to: string, cookie: string | null) =>
 
 const nowSec = () => Math.floor(Date.now() / 1000);
 
-async function body(req: Request, max = 20_000): Promise<any> {
-  const len = Number(req.headers.get("content-length") || 0);
-  if (len > max) throw new AppError(41300, "資料太大了", 413);
+async function textOf(req: Request, max: number) {
+  if (Number(req.headers.get("content-length") || 0) > max) throw new AppError(41300, "資料太大了", 413);
   const text = await req.text();
   if (text.length > max) throw new AppError(41300, "資料太大了", 413);
+  return text;
+}
+async function body(req: Request, max = 20_000): Promise<any> {
+  const text = await textOf(req, max);
   let v: any;
   try { v = text ? JSON.parse(text) : {}; } catch { throw new AppError(40000, "資料格式不對"); }
   // 一定要是 {…}：送 null、陣列、數字進來，後面讀欄位時會整個壞掉（壞資料測試找到的）
@@ -217,7 +220,7 @@ export async function handle(req: Request, env: Env, now = nowSec()): Promise<Re
       const back = `/h/${h.token}`;
       try {
         await H.checkRate(db, env, `login|${req.headers.get("cf-connecting-ip") ?? "local"}`, now, 30);
-        const form = new URLSearchParams(await req.text());
+        const form = new URLSearchParams(await textOf(req, 2_000));
         const r = await A.login(db, h, { code: form.get("password") }, now);
         return redirect(`${back}?login=ok`, A.loginCookie(h, req, r.code));
       } catch (e) {
@@ -333,6 +336,9 @@ export async function handle(req: Request, env: Env, now = nowSec()): Promise<Re
     return json({ error: localize("找不到這個網址", lang) }, 404);
   } catch (e) {
     if (e instanceof AppError) return json({ error: localize(e.message, lang), code: e.code }, e.status);
+    // Cloudflare 免費方案一天能讀 500 萬列、寫 10 萬列，用完以後查詢會直接失敗，到 UTC 0 點才恢復
+    if (/free tier daily|daily row (read|write) limit/i.test(String((e as any)?.message) + String((e as any)?.cause?.message ?? "")))
+      return json({ error: localize("這個網站今天的免費用量用完了，資料都還在。台灣時間早上 8 點後就能再用", lang), code: 42905 }, 503);
     console.error(e);
     return json({ error: localize("伺服器出了點問題，請稍後再試", lang) }, 500);
   } finally {

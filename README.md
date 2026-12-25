@@ -38,7 +38,7 @@ It also handles cooking and dishes, messes someone left behind, days away, overn
 | [Raspberry Pi or Linux](selfhost/README.md) | Keeping your data at home | A 64-bit Raspberry Pi and a card, or a Linux machine that stays on |
 | [Any computer](selfhost/README.md#run-it-by-hand) | Trying it on your own machine | Node.js 24 or later |
 
-You can move between them at any time: **Settings → Export data**, then import the file in the new place.
+You can move between them at any time: **Settings → Export data**, then import the file in the new place. Bills stay the same to the last dollar. Photos and proposals that haven't taken effect don't move, and everyone claims a new personal code.
 
 ## Deploy your own
 

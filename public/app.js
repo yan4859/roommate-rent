@@ -86,7 +86,8 @@ async function api(path, opts = {}, code = myCode) {
   const r = await fetch(path, { ...opts, headers });
   const j = await r.json().catch(() => ({}));
   if (!r.ok) {
-    const e = new Error(j.error || t("connErr", r.status)); e.status = r.status; e.code = j.code;
+    // 沒有內容的 429：Cloudflare 免費方案一天 10 萬次請求用完了，回的是它自己的錯誤頁
+    const e = new Error(j.error || (r.status === 429 ? t("quotaErr") : t("connErr", r.status))); e.status = r.status; e.code = j.code;
     // 存著的個人代碼不能用了（例如在別支手機換了新代碼）：登出，請他重新登入
     if (r.status === 401 && j.code === 51001 && code && code === myCode) { logout(); setTimeout(() => load(), 0); e.message = t("loginExpired"); }
     throw e;
@@ -755,6 +756,7 @@ function dissolveBanner() {
     ${canWrite() ? `<div class="actions" style="justify-content:flex-start"><button class="danger" data-finish>${t("endFinish")}</button></div>` : ""}</div>`;
 }
 function renderBanner() {
+  if (S.view !== "member") return;   // 「可以加到主畫面」的事件隨時會來，還沒加入的人沒有下面這些資料
   const out = [];
   if (S.demo) out.push(demoBanner());
   out.push(dissolveBanner());
@@ -1095,7 +1097,7 @@ function waitText(j, l) {
   const mine = canWrite() && l.wait_id !== me && (me === j.doer_id || me === l.payer_id);
   return `<div class="muted small">${s}${mine ? ` <button class="link-btn" data-remind="job:${j.job_id}:${l.wait_id}">${t("remindBtn")}</button>` : ""}</div>`;
 }
-/** 幫人做的事的紀錄（最近 45 天＋還沒結算的） */
+/** 幫人做的事的紀錄（最近 7 天＋還沒結算的） */
 function jobsList() {
   const js = S.books?.jobs || [];
   if (!js.length) return `<div class="card empty">${t("noJobs")}</div>`;

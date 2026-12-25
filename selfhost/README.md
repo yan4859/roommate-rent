@@ -69,10 +69,17 @@ Two ways that don't need changes to your router:
 
 ## Run it by hand
 
-For Mac, Windows, or a Linux machine without systemd. Install [Node.js 24 or later](https://nodejs.org/), download this repository, and run this inside it:
+For Mac, Windows, or a Linux machine without systemd.
+
+1. Install [Node.js 24 or later](https://nodejs.org/).
+2. Download [the code as a zip](https://github.com/yan4859/roommate-rent/archive/refs/heads/main.zip) and unpack it.
+3. Open a terminal (PowerShell or Terminal on Windows) and go into the unpacked folder: type `cd `, drag the folder into the window, press Enter.
+4. Run:
 
 ```bash
-npm start
+node selfhost/server.ts
 ```
 
-Data goes into `data/roommate-rent.sqlite`, with daily backups in `data/backups/`. It runs until you close the window. The settings you can change are listed at the top of [server.ts](server.ts).
+It prints two addresses: `http://localhost:8787` for this computer, and another one for phones on the same Wi-Fi. The first time, macOS or Windows may ask whether to allow connections. Allow them, or phones can't get in. Keep the computer on and the window open, or your roommates can't open the page.
+
+Data goes into `data/roommate-rent.sqlite`, with daily backups in `data/backups/`. To update, unpack the new version and copy your `data` folder into it. The settings you can change are listed at the top of [server.ts](server.ts).

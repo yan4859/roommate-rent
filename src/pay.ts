@@ -49,9 +49,23 @@ const syncBill = (db: Db, h: HouseRow, member: number, me: number, now: number) 
     db.prep(`UPDATE bill_line SET paid_at = NULL, marked_by = NULL, paid_method = NULL WHERE ${mine} AND paid_at IS NOT NULL AND total <> 0 AND total <> ${got}`, member, h.house_id),
   ];
 };
-const insert = (db: Db, h: HouseRow, x: { period: number; member: number; kind: Pay["kind"]; amount: number; method: string; me: number; done: boolean }, now: number) =>
-  db.prep(`INSERT INTO payment (house_id, period_id, member_id, kind, amount, method, claimed_at, claimed_by, confirmed_at, confirmed_by, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    h.house_id, x.period, x.member, x.kind, x.amount, x.method, now, x.me, x.done ? now : null, x.done ? x.me : null, now);
+/**
+ * 付款紀錄的「版本」：多一筆、確認一筆、改回一筆都會變大。member = null 看整期的。
+ * 金額是先讀再算的，寫入時版本要跟讀的時候一樣才寫：連按、代收人和室友同時按，都只會記一次
+ */
+const VERSION = `COUNT(*) + COUNT(confirmed_at) + COUNT(voided_at)`;
+const versionOf = async (db: Db, period: number) => (await db.first<{ v: number }>(`SELECT ${VERSION} AS v FROM payment WHERE period_id = ?`, period))!.v;
+type NewPay = { period: number; member: number; kind: Pay["kind"]; amount: number; method: string; me: number; done: boolean; seen: number; own: boolean };
+const insert = (db: Db, h: HouseRow, x: NewPay, now: number) =>
+  db.prep(`INSERT INTO payment (house_id, period_id, member_id, kind, amount, method, claimed_at, claimed_by, confirmed_at, confirmed_by, created_at) SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+    WHERE (SELECT ${VERSION} FROM payment WHERE period_id = ?${x.own ? ` AND member_id = ? AND kind = 'bill'` : ""}) = ?`,
+    h.house_id, x.period, x.member, x.kind, x.amount, x.method, now, x.me, x.done ? now : null, x.done ? x.me : null, now, x.period, ...(x.own ? [x.member] : []), x.seen);
+/** 連按「先繳 100」：一筆接一筆送來，每一筆都算得過去。10 秒內同一個人記一樣的金額，當成按了兩下 */
+async function notTwice(db: Db, period: number, member: number, kind: Pay["kind"], amount: number, me: number, now: number) {
+  if (await db.first(`SELECT 1 AS x FROM payment WHERE period_id = ? AND member_id = ? AND kind = ? AND amount = ? AND claimed_by = ? AND created_at > ? AND voided_at IS NULL`,
+    period, member, kind, amount, me, now - 10)) fail(50617, "你剛剛已經記過一樣的金額了；真的有兩筆的話，等幾秒再記一次");
+}
+const stale = () => fail(50606, "金額剛剛變了，請重新看一次再標記");
 
 /**
  * 一張帳單，或搬走的人的整張結算單（period = null，他所有還沒完成的帳單一起）。
@@ -60,8 +74,8 @@ const insert = (db: Db, h: HouseRow, x: { period: number; member: number; kind: 
 export async function pay(db: Db, h: HouseRow, me: Me, period: number | null, member: number, body: any, now: number) {
   const method = methodOf(body?.method ?? "transfer"), c = await collectorOf(db, h);
   if (me.member_id !== member && me.member_id !== c) fail(50603, "只有本人或代收人可以標記");
-  const rows = await db.all<{ period_id: number; total: number; got: number; claimed: number }>(
-    `SELECT b.period_id, b.total, COALESCE(SUM(CASE WHEN y.confirmed_at IS NOT NULL THEN y.amount END), 0) AS got,
+  const rows = await db.all<{ period_id: number; total: number; got: number; claimed: number; seen: number }>(
+    `SELECT b.period_id, b.total, (SELECT ${VERSION} FROM payment v WHERE v.period_id = b.period_id AND v.member_id = b.member_id AND v.kind = 'bill') AS seen, COALESCE(SUM(CASE WHEN y.confirmed_at IS NOT NULL THEN y.amount END), 0) AS got,
        COALESCE(SUM(CASE WHEN y.confirmed_at IS NULL THEN y.amount END), 0) AS claimed
      FROM bill_line b JOIN period p ON p.period_id = b.period_id
      LEFT JOIN payment y ON y.period_id = b.period_id AND y.member_id = b.member_id AND y.kind = 'bill' AND y.voided_at IS NULL
@@ -71,8 +85,8 @@ export async function pay(db: Db, h: HouseRow, me: Me, period: number | null, me
   const rest = rows.reduce((a, r) => a + r.total - r.got, 0), claimed = rows.reduce((a, r) => a + r.claimed, 0);
   if (!rows.some((r) => r.total !== r.got)) fail(50602, "這張已經標記過了");
   // 按下去的那一刻，金額要跟他看到的一樣（中間又結算了一期就重新看）
-  if (period == null && Number(body?.total) !== rest) fail(50606, "金額剛剛變了，請重新看一次再標記");
-  const payer = rest > 0 ? member : c, receiver = rest > 0 ? c : member;
+  if (period == null && Number(body?.total) !== rest) stale();
+  const receiver = rest > 0 ? c : member;
   const got = !rest || me.member_id === receiver;   // 正負剛好抵掉：沒有誰付給誰，誰按都算結清
   const stmts: D1PreparedStatement[] = [];
   if (got && claimed) {   // 對方說付了 → 收到了
@@ -85,14 +99,16 @@ export async function pay(db: Db, h: HouseRow, me: Me, period: number | null, me
       const x = Number(body.amount) * Math.sign(rest);
       if (!Number.isInteger(x) || x * rest <= 0 || Math.abs(x) > Math.abs(amount)) fail(50608, "金額要是整數，而且不能超過還沒繳的");
       amount = x;
-      stmts.push(insert(db, h, { period, member, kind: "bill", amount, method, me: me.member_id, done: got }, now));
+      await notTwice(db, period, member, "bill", amount, me.member_id, now);
+      stmts.push(insert(db, h, { period, member, kind: "bill", amount, method, me: me.member_id, done: got, seen: rows[0].seen, own: true }, now));
     } else for (const r of rows) if (r.total - r.got - r.claimed)
-      stmts.push(insert(db, h, { period: r.period_id, member, kind: "bill", amount: r.total - r.got - r.claimed, method, me: me.member_id, done: got }, now));
+      stmts.push(insert(db, h, { period: r.period_id, member, kind: "bill", amount: r.total - r.got - r.claimed, method, me: me.member_id, done: got, seen: r.seen, own: true }, now));
   }
+  const n = stmts.length;
   if (got) stmts.push(...syncBill(db, h, member, me.member_id, now));
-  else stmts.push(note(db, h.house_id, "paid", now, { to: receiver, by: me.member_id }));
-  void payer;
-  await db.batch(stmts);
+  const done = await db.batch(stmts);
+  if (!done.slice(0, n).some((r) => r.meta.changes)) stale();   // 別人（或上一下）剛剛已經記了
+  if (!got) await db.batch([note(db, h.house_id, "paid", now, { to: receiver, by: me.member_id })]);
   return { ok: true, state: got ? "confirmed" : "claimed" };
 }
 
@@ -140,13 +156,15 @@ export async function periodMoney(db: Db, h: HouseRow, period: number) {
 
 /** 先墊：最多墊到缺口 */
 export async function advance(db: Db, h: HouseRow, me: Me, period: number, body: any, now: number) {
-  const method = methodOf(body?.method ?? "transfer"), amount = Number(body?.amount), s = await periodMoney(db, h, period);
+  const method = methodOf(body?.method ?? "transfer"), amount = Number(body?.amount), seen = await versionOf(db, period), s = await periodMoney(db, h, period);
   if (method === "treat") fail(50616, "墊款要用轉帳或現金：是拿來付房東的");
   if (!Number.isInteger(amount) || amount <= 0) fail(50611, "要墊的金額要是 1 以上的整數");
+  await notTwice(db, period, me.member_id, "advance", amount, me.member_id, now);
   if (amount > s.room) fail(50612, `最多還能墊 ${s.room} 元（只補付房東的缺口）`);
   const done = me.member_id === await collectorOf(db, h);   // 代收人自己墊：錢本來就在他那
-  await db.batch([insert(db, h, { period, member: me.member_id, kind: "advance", amount, method, me: me.member_id, done }, now),
-    note(db, h.house_id, "advance", now, { by: me.member_id }), ...(done ? [] : [note(db, h.house_id, "paid", now, { to: await collectorOf(db, h), by: me.member_id })])]);
+  const r = await db.batch([insert(db, h, { period, member: me.member_id, kind: "advance", amount, method, me: me.member_id, done, seen, own: false }, now)]);
+  if (!r[0].meta.changes) stale();
+  await db.batch([note(db, h.house_id, "advance", now, { by: me.member_id }), ...(done ? [] : [note(db, h.house_id, "paid", now, { to: await collectorOf(db, h), by: me.member_id })])]);
   return { ok: true };
 }
 
@@ -154,10 +172,11 @@ export async function advance(db: Db, h: HouseRow, me: Me, period: number, body:
 export async function payBack(db: Db, h: HouseRow, me: Me, period: number, member: number, body: any, now: number) {
   const c = await collectorOf(db, h);
   if (me.member_id !== c) fail(50613, "還墊的錢由代收人付");
-  const x = (await periodMoney(db, h, period)).back.get(member) ?? 0;
+  const seen = await versionOf(db, period), x = (await periodMoney(db, h, period)).back.get(member) ?? 0;
   if (!x) fail(50614, "現在沒有要還給他的錢");
-  await db.batch([insert(db, h, { period, member, kind: "back", amount: -x, method: methodOf(body?.method ?? "transfer"), me: me.member_id, done: member === c }, now),
-    ...(member === c ? [] : [note(db, h.house_id, "paid", now, { to: member, by: me.member_id })])]);
+  const r = await db.batch([insert(db, h, { period, member, kind: "back", amount: -x, method: methodOf(body?.method ?? "transfer"), me: me.member_id, done: member === c, seen, own: false }, now)]);
+  if (!r[0].meta.changes) stale();
+  if (member !== c) await db.batch([note(db, h.house_id, "paid", now, { to: member, by: me.member_id })]);
   return { ok: true, amount: x };
 }
 

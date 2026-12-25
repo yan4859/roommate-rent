@@ -21,6 +21,7 @@ const I18N = {
     pts: (x) => `${x} 分`,
     hours: (x) => `${x} 小時`,
     connErr: (s) => `連線有問題（${s}）`,
+    quotaErr: "這個網站今天的免費用量用完了，資料都還在。台灣時間早上 8 點後就能再用",
     linkCopied: "連結已複製",
     copyPrompt: "複製這條連結：",
     recent: "最近打開過的家",
@@ -130,7 +131,7 @@ const I18N = {
     dataH: "資料",
     trialHouse: (d, a) => `這是<b>試用站</b>：${d} 天沒人打開這個家就會自動刪除。要長期使用，可以${a}，再把資料匯出、匯入過去。`,
     exportBtn: "匯出資料（.json）",
-    dataP: "匯出的檔案包含所有紀錄和結算，可以在首頁匯入成一個新的家。評分、投票和適應期的報價是匿名的，不會放進檔案；還沒結束的投票，匯入後要重投。刪除這個家會把所有資料永久刪掉，沒辦法復原。",
+    dataP: "匯出的檔案包含家事、帳單、付款和設定，可以在首頁匯入成一個新的家。評分、投票和適應期的報價是匿名的，不會放進檔案；還沒結束的投票，匯入後要重投。照片和還沒生效的提案也不會帶過去。刪除這個家會把所有資料永久刪掉，沒辦法復原。",
     // 代碼、登入、主人、大家同意、相簿
     shareText: (name, link) => `我們的合租帳本「${name}」：${link}\n打開可以看規則、選房間申請。連結 7 天內有效。`,
     heroP: "不用註冊、不用下載 App。建一個家，把邀請連結傳給室友；每個人有一組自己的個人代碼，拿來看帳、登記和同意事情。",
@@ -984,6 +985,7 @@ const I18N = {
     pts: (x) => `${x} pts`,
     hours: (x) => `${x} h`,
     connErr: (s) => `Connection problem (${s})`,
+    quotaErr: "This site has used up its free allowance for today. Your data is safe. It works again after 00:00 UTC",
     linkCopied: "Link copied",
     copyPrompt: "Copy this link:",
     recent: "Houses opened on this phone",
@@ -1093,7 +1095,7 @@ const I18N = {
     dataH: "Data",
     trialHouse: (d, a) => `This is the <b>trial site</b>: if nobody opens this house for ${d} days, it's deleted automatically. To keep using it, ${a}, then export your data and import it there.`,
     exportBtn: "Export data (.json)",
-    dataP: "The export has every record and settlement, and can be imported as a new house from the home page. Ratings, votes and trial-period quotes are anonymous, so they're left out; votes still open start over after an import. Deleting the house erases all its data permanently. It can't be undone.",
+    dataP: "The export has the chores, bills, payments and settings, and can be imported as a new house from the home page. Ratings, votes and trial-period quotes are anonymous, so they're left out; votes still open start over after an import. Photos and proposals that haven't taken effect are left out too. Deleting the house erases all its data permanently. It can't be undone.",
     // 代碼、登入、主人、大家同意、相簿
     shareText: (name, link) => `Our house "${name}" on Roommate Rent: ${link}\nOpen it to see the rules and apply for a room. The link works for 7 days.`,
     heroP: "No sign-up, no app to install. Create a house and send your roommates an invitation link. Everyone gets a personal code for seeing the books, logging chores and approving changes.",

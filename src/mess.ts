@@ -174,8 +174,10 @@ export async function report(db: Db, h: HouseRow, me: Me, b: MessIn, now: number
   const until = now + (causers.every((x) => x === me.member_id) ? VOTE_WINDOW : VOTE_MAX);
   const r = await db.first<{ mess_id: number }>(
     `INSERT INTO mess (house_id, chore_type_id, place, reporter_id, day, reported_at, unit, k, vote_deadline, reserve_until, note)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING mess_id`,
-    h.house_id, choreId, place, me.member_id, today, now, unit, k, until, now + RESERVE, note);
+     SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+     WHERE NOT EXISTS (SELECT 1 FROM mess WHERE house_id = ? AND reporter_id = ? AND chore_type_id IS ? AND place IS ? AND k = ? AND note IS ? AND reported_at > ?) RETURNING mess_id`,
+    h.house_id, choreId, place, me.member_id, today, now, unit, k, until, now + RESERVE, note, h.house_id, me.member_id, choreId, place, k, note, now - 10);
+  if (!r) fail(51426, "你剛剛已經回報過這筆了");   // 連按：10 秒內一模一樣的只算一筆
   const id = r!.mess_id;
   try {
     await db.batch([
@@ -220,10 +222,12 @@ export async function clean(db: Db, h: HouseRow, me: Me, id: number, photos: Pho
   const m = await one(db, h, id);
   checkClean(m, me.member_id, now);
   photoCheck(photos, "after", needPhotos);
-  await db.batch([
-    db.prep(`UPDATE mess SET cleaner_id = ?, cleaned_at = ? WHERE mess_id = ? AND cleaner_id IS NULL`, me.member_id, now, id),
-    ...photoStmts(db, id, photos, "after"),
-  ]);
+  const r = await db.run(`UPDATE mess SET cleaner_id = ?, cleaned_at = ? WHERE mess_id = ? AND cleaner_id IS NULL`, me.member_id, now, id);
+  if (!r.meta.changes) fail(51412, "這筆已經收好了或取消了");   // 兩個人同時按：先寫進去的算
+  if (photos.length) try { await db.batch(photoStmts(db, id, photos, "after")); } catch (e) {
+    await db.run(`UPDATE mess SET cleaner_id = NULL, cleaned_at = NULL WHERE mess_id = ? AND cleaner_id = ?`, id, me.member_id);
+    throw e;
+  }
   return { ok: true, points: Math.round((m.k_final ?? m.k) * m.unit * 100) / 100 };
 }
 

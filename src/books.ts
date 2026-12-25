@@ -370,7 +370,7 @@ export const periodRows = (db: Db, h: HouseRow) =>
 /** 有一期結束了還沒結算？網頁打開時先看這個：結算和算畫面分兩次請求做，各自不超過 D1 的查詢上限 */
 export const settleDue = (rows: PeriodRow[], h: HouseRow, now: number) => rows.some((r) => r.settled_at == null && r.end_day <= dayOf(h.tz, now) && r.end_day < NEVER);
 /** 解散後都結清了：最後一期不再結束 */
-const NEVER = "9999-12-31";
+export const NEVER = "9999-12-31";
 
 /** 確保：第一期的帳單開了；已經結束的期都結算了（一次最多 limit 期，D1 一次請求的查詢數有上限） */
 export async function ensure(db: Db, h: HouseRow, now: number, limit = 3, known?: PeriodRow[]): Promise<PeriodRow[] | undefined> {

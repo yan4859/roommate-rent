@@ -51,7 +51,7 @@ const cookieName = (h: House) => `rr_${h.token}`;
 function readCookie(req: Request, name: string) {
   for (const part of (req.headers.get("cookie") ?? "").split(";")) {
     const i = part.indexOf("=");
-    if (i > 0 && part.slice(0, i).trim() === name) return decodeURIComponent(part.slice(i + 1).trim());
+    if (i > 0 && part.slice(0, i).trim() === name) return part.slice(i + 1).trim();   // 代碼只有英文數字，不用解碼（壞掉的 % 會讓解碼出錯）
   }
   return null;
 }

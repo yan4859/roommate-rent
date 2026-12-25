@@ -654,8 +654,10 @@ export async function proposeSettings(db: Db, h: House, me: Me, body: any, now: 
   if (target && ops[0].move_out == null) done[0].move_out = dayOf(h.tz, now);   // 房租算到提出那天，不是生效那天
   const memo = body?.note ? str(body.note, 200, "說明") : null;
   const p = await db.first<Proposal>(
-    `INSERT INTO proposal (house_id, kind, proposer_id, target_id, payload, created_at) VALUES (?, 'settings', ?, ?, ?, ?) RETURNING *`,
+    `INSERT INTO proposal (house_id, kind, proposer_id, target_id, payload, created_at) SELECT ?1, 'settings', ?2, ?3, ?4, ?5
+     WHERE NOT EXISTS (SELECT 1 FROM proposal WHERE house_id = ?1 AND kind = 'settings' AND status = 'open' AND proposer_id = ?2 AND payload = ?4) RETURNING *`,
     h.house_id, me.member_id, target, JSON.stringify({ ops: done, note: memo, rev, ...(scope ? { scope } : {}) }), now);
+  if (!p) fail(50827, "已經有一個一樣的提案在等大家回應了");   // 連按
   await db.batch([
     db.prep(`INSERT INTO proposal_vote (proposal_id, member_id, approve, voted_at) VALUES (?, ?, 1, ?)`, p!.proposal_id, me.member_id, now),
     note(db, h.house_id, "proposal", now, { by: me.member_id, data: { proposal_id: p!.proposal_id, scope } }),
@@ -695,8 +697,10 @@ export async function proposeOwner(db: Db, h: House, me: Me, body: any, now: num
   if (await db.first(`SELECT 1 AS x FROM proposal WHERE house_id = ? AND kind = 'owner' AND status = 'open' AND COALESCE(json_extract(payload, '$.vote'), 0) = ?`, h.house_id, byVote ? 1 : 0))
     fail(50828, "已經有一個換主人的提案在等回應");
   const p = await db.first<Proposal>(
-    `INSERT INTO proposal (house_id, kind, proposer_id, target_id, payload, created_at) VALUES (?, 'owner', ?, ?, ?, ?) RETURNING *`,
+    `INSERT INTO proposal (house_id, kind, proposer_id, target_id, payload, created_at) SELECT ?1, 'owner', ?2, ?3, ?4, ?5
+     WHERE NOT EXISTS (SELECT 1 FROM proposal WHERE house_id = ?1 AND kind = 'owner' AND status = 'open' AND payload = ?4) RETURNING *`,
     h.house_id, me.member_id, to, JSON.stringify(byVote ? { vote: 1 } : {}), now);
+  if (!p) fail(50828, "已經有一個換主人的提案在等回應");
   await db.batch([
     ...(byVote ? [db.prep(`INSERT INTO proposal_vote (proposal_id, member_id, approve, voted_at) VALUES (?, ?, 1, ?)`, p!.proposal_id, me.member_id, now)] : []),
     note(db, h.house_id, "proposal", now, { to: byVote ? null : to, by: me.member_id, data: { proposal_id: p!.proposal_id, scope: "owner" } })]);

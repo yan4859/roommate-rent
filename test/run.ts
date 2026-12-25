@@ -7,7 +7,7 @@
 // 月初每人照固定的錢繳（A 5,000、B 7,000）；月底少做的人付給多做的人。
 
 import { readFileSync, readdirSync } from "node:fs";
-import { convertV4MiniflareOptions, Miniflare } from "miniflare";
+import { MIG, NODE, openDb } from "./backend.ts";
 import { AppError, Db } from "../src/db.ts";
 import * as H from "../src/house.ts";
 import { cron, handle } from "../src/index.ts";
@@ -32,35 +32,7 @@ function check(name: string, cond: boolean, detail = "") {
   console.log(`  ✓ ${name}`);
 }
 
-// 兩種跑法：預設用 Miniflare（跟 Cloudflare 一樣的 D1）；BACKEND=node 用自己架時的 node:sqlite，證明兩邊跑的是同一套規則
-const NODE = process.env.BACKEND === "node";
-const MIG = decodeURIComponent(new URL("../migrations/", import.meta.url).pathname);
-let mf: Miniflare | null = null;
-let d1: D1Database;
-if (NODE) {
-  const { LocalD1, asD1 } = await import("../selfhost/d1.ts");
-  const local = new LocalD1(":memory:");
-  local.migrate(MIG);
-  d1 = asD1(local);
-} else {
-  mf = new Miniflare(convertV4MiniflareOptions({ modules: true, script: "export default {}", d1Databases: ["DB"] }));
-  d1 = await mf.getD1Database("DB") as unknown as D1Database;
-  // 照 wrangler 的方式套用 migration：一句一句執行（觸發程序的 BEGIN…END 裡也有分號）
-  for (const file of readdirSync(MIG).filter((f) => f.endsWith(".sql")).sort()) {
-    const lines = readFileSync(MIG + file, "utf8").split("\n");
-    let buf = "", inTrigger = false;
-    for (const raw of lines) {
-      const line = raw.replace(/--.*$/, "");
-      if (!line.trim()) continue;
-      buf += line + "\n";
-      if (/^\s*CREATE TRIGGER/i.test(line)) inTrigger = true;
-      if ((inTrigger && /^\s*END;\s*$/i.test(line)) || (!inTrigger && /;\s*$/.test(line))) {
-        await d1.prepare(buf).run();
-        buf = ""; inTrigger = false;
-      }
-    }
-  }
-}
+const { d1, close } = await openDb();
 console.log(`資料庫：${NODE ? "node:sqlite（自己架）" : "Miniflare D1（Cloudflare）"}`);
 const env: H.Env = { DB: d1 };
 const db = new Db(d1);
@@ -1569,11 +1541,11 @@ async function testMessVotes() {
   await U.seen(db, h, b, t + 100);
   await M.due(db, h, t + 100 + 48 * 3600);
   check("A 回報 6 天、B 填 2 天、另外兩人沒填：取 4 天（以前沒填的都算 6，會變成 6 天）", await k(m1.mess_id) === 4);
-  const m2 = await M.report(db, h, me(a), { chore_type_id: ch[0], k: 6, causers: [b, c], photos: PHOTO }, t);
+  const m2 = await M.report(db, h, me(a), { chore_type_id: ch[0], k: 6, causers: [b, c], photos: PHOTO }, t + 30);
   await U.seen(db, h, b, t + 100);
   await M.due(db, h, t + 100 + 49 * 3600);
   check("兩個人造成的：只有一個看到，還不倒數", await k(m2.mess_id) === null);
-  await M.due(db, h, t + 7 * 86400);
+  await M.due(db, h, t + 30 + 7 * 86400);
   check("一直沒人打開、沒人填：7 天後照回報的人估的", await k(m2.mess_id) === 6);
   const m3 = await M.report(db, h, me(d), { chore_type_id: ch[0], k: 3, causers: [d], photos: PHOTO }, t);
   await M.due(db, h, t + 48 * 3600);
@@ -1777,5 +1749,5 @@ try {
   testVersion();
   console.log(`\n全部通過（${passed} 項）`);
 } finally {
-  await mf?.dispose();
+  await close();
 }

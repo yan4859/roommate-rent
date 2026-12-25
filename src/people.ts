@@ -159,7 +159,8 @@ export async function leaveNote(db: Db, h: HouseRow, me: Me, memberId: number, t
   if (!m!.move_out || m!.move_out <= dayOf(h.tz, now)) fail(51243, "只能留言給已經告知、還沒搬走的室友");
   if ((await db.first<{ n: number }>(`SELECT COUNT(*) AS n FROM leave_note WHERE member_id = ? AND by_id = ?`, memberId, me.member_id))!.n >= 5)
     fail(51244, "給同一個人最多留 5 則");
-  await db.run(`INSERT INTO leave_note (member_id, by_id, body, at) VALUES (?, ?, ?, ?)`, memberId, me.member_id, body, now);
+  await db.run(`INSERT INTO leave_note (member_id, by_id, body, at) SELECT ?1, ?2, ?3, ?4
+    WHERE NOT EXISTS (SELECT 1 FROM leave_note WHERE member_id = ?1 AND by_id = ?2 AND body = ?3)`, memberId, me.member_id, body, now);   // 一模一樣的留一次就好（連按）
   return { ok: true };
 }
 

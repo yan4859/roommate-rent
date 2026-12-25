@@ -1,0 +1,6 @@
+# Security headers for every page. Cloudflare reads this file; selfhost/server.ts reads the same one.
+# 每一頁的安全標頭。Cloudflare 會讀這個檔案，自己架的 selfhost/server.ts 讀同一份。
+/*
+  Content-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; img-src 'self' blob:; connect-src 'self'; manifest-src 'self'; worker-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'
+  X-Content-Type-Options: nosniff
+  Referrer-Policy: same-origin

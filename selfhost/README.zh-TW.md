@@ -71,10 +71,15 @@ sudo ./selfhost/install-linux.sh
 
 給 Mac、Windows，或沒有 systemd 的 Linux 機器用。
 
-裝 [Node.js 24 以上](https://nodejs.org/)，然後：
+1. 安裝 [Node.js 24 以上](https://nodejs.org/)。
+2. 下載[程式的壓縮檔](https://github.com/yan4859/roommate-rent/archive/refs/heads/main.zip)，解壓縮。
+3. 打開終端機（Windows 是 PowerShell 或「終端機」），進到解開的資料夾：輸入 `cd `，把資料夾拖進視窗，按 Enter。
+4. 執行：
 
 ```bash
-npm start
+node selfhost/server.ts
 ```
 
-資料在 `data/roommate-rent.sqlite`，每天備份到 `data/backups/`。可以用的環境變數寫在 `selfhost/server.ts` 最上面。
+畫面會印出兩個網址：`http://localhost:8787` 給這台電腦自己用，另一個給同一個 Wi-Fi 的手機用。第一次執行時，Mac 或 Windows 會問要不要允許連線，選允許，手機才連得到。電腦要開著、視窗不能關，室友才打得開。
+
+資料在 `data/roommate-rent.sqlite`，每天備份到 `data/backups/`。要換新版，就解壓縮新的，把原本的 `data` 資料夾複製進去。可以用的環境變數寫在 `selfhost/server.ts` 最上面。
