@@ -177,6 +177,8 @@ const shareButtons = (link) => (LANG === "zh"
   ? `<a class="teal btn" href="https://line.me/R/share?text=${encodeURIComponent(t("shareText", S.house.name, link))}" target="_blank" rel="noopener">${t("shareLine")}</a>`
   : `<button type="button" class="teal" data-share="${esc(link)}">${t("share")}</button>`);
 /** 邀請連結：本身就帶著我的同意，拿到的人 7 天內看得到規則、可以申請。5 天內重複按給同一條，不用每次開新的 */
+// 自己架、用 localhost 打開的：這種網址傳給別人打不開
+const localOnly = /^(localhost|127\.\d+\.\d+\.\d+|\[::1\])$/.test(location.hostname);
 async function invite() {
   let inv = readJson(K.invite, null);
   if (!inv || Date.now() - inv.at > 5 * 86400e3 || !(S.views || []).some((v) => v.by_id === me && !v.name)) {
@@ -185,7 +187,7 @@ async function invite() {
     load();
   }
   const link = `${shareLink(TOKEN)}#key=${inv.key}`;
-  $("#who-body").innerHTML = `<h3>${t("inviteH")}</h3><p class="small">${t("inviteP")}</p><div class="link-box">${esc(link)}</div>
+  $("#who-body").innerHTML = `<h3>${t("inviteH")}</h3><p class="small">${t("inviteP")}</p>${localOnly ? `<div class="notice warn small">${t("localLink")}</div>` : ""}<div class="link-box">${esc(link)}</div>
     <div class="actions"><button class="ghost" data-copy="${esc(link)}">${t("copyLink")}</button>${shareButtons(link)}</div>
     <div class="actions"><button class="ghost small-btn" data-close>${t("close")}</button></div>`;
   $("#who-dialog").showModal();
@@ -255,7 +257,9 @@ async function renderLanding() {
       </div>
       <div class="form-row" style="margin-top:10px">
         <label class="grow">${t("meName")}<input type="text" name="me" maxlength="30" placeholder="${t("meNamePh")}" required></label>
+        <label>${t("setPeriodDay")}<input type="number" name="period_day" min="1" max="28" step="1" value="${new Date().getDate() <= 28 ? new Date().getDate() : 1}" required></label>
       </div>
+      <p class="muted small">${t("periodDayP")}</p>
       <h3>${t("roomsH")}</h3>
       <p class="muted small">${t("roomsP")}</p>
       <div id="room-rows"></div>
@@ -343,7 +347,7 @@ async function renderLanding() {
     btn.disabled = true;
     try {
       const r = await post("/api/houses", {
-        name: f.name.value.trim(), total_rent: Number(f.total_rent.value), me: f.me.value.trim(),
+        name: f.name.value.trim(), total_rent: Number(f.total_rent.value), me: f.me.value.trim(), period_day: Number(f.period_day.value),
         rooms, commons: [], lang: LANG, tz: Intl.DateTimeFormat().resolvedOptions().timeZone,
         default_chores: f.defaults.checked, default_treats: f.defaults.checked,
       });
@@ -553,9 +557,13 @@ function busy() {
   if (a && /^(INPUT|TEXTAREA|SELECT)$/.test(a.tagName)) return true;
   return Object.keys(rateDraft).length > 0;
 }
+/** 這一頁有填了還沒送出的欄位：重畫會把它跳回原本的值（日期會悄悄變回今天） */
+const filling = () => [...document.querySelectorAll(".tab.on :is(input, textarea, select)")].some((x) =>
+  x.tagName === "SELECT" ? [...x.options].some((o) => o.selected !== o.defaultSelected) && !(x.selectedIndex === 0 && ![...x.options].some((o) => o.defaultSelected))
+    : x.type === "checkbox" || x.type === "radio" ? x.checked !== x.defaultChecked : x.type === "file" ? x.files.length > 0 : x.value !== x.defaultValue);
 async function refresh() {
   if (!S || document.hidden || busy()) return;
-  try { await load(S.view !== "member" || tab === "settings"); } catch { /* 網路斷了，下次再試 */ }
+  try { await load(S.view !== "member" || tab === "settings" || filling()); } catch { /* 網路斷了，下次再試 */ }
 }
 function scheduleRefresh() {
   const waiting = pending || (S && S.view !== "member") || (S && openProposals().some((p) => p.waiting.includes(me) || p.proposer_id === me));
@@ -783,6 +791,9 @@ function renderBanner() {
   const mine = needsMe();
   if (mine.length && canWrite()) out.push(`<h2>${t("needYou")}</h2>${mine.map(proposalCard).join("")}`);
   if (canWrite() && payTodo().length && tab !== "settle") out.push(`<div class="ask mine"><div>${t("payTodoP", payTodo().length)}</div><div class="actions"><button class="teal" data-goto-settle>${t("payTodoGo")}</button></div></div>`);
+  // 要我回應的（沒回應時間到就照對方說的算）：分頁上的小點不夠明顯
+  const wait = withForMe().length + linesForMe().length + messesForMe().length;
+  if (wait && tab !== "review") out.push(`<div class="ask mine"><div>${t("reviewTodoP", wait)}</div><div class="actions"><button class="teal" data-goto-review>${t("reviewTodoGo")}</button></div></div>`);
   $("#banner").innerHTML = out.join("");
 }
 const deviceText = (d) => [d.city, t("deviceName")[d.device] ?? d.device ?? ""].filter(Boolean).join(LANG === "zh" ? "的 " : ", ") || t("deviceUnknown");
@@ -810,8 +821,13 @@ function earlyWarn(h, n) {
   return `<div class="notice warn">${t("earlyWarn", Math.max(1, Math.floor(days + 1)), pts(h.produced_points), ppt(h.price_per_point))}</div>`;
 }
 function inviteCard() {
-  const vacant = vacancies().length;
-  if (!vacant || !canWrite() || (showWelcome && welcomeInvite) || localStorage.getItem(K.inviteHide)) return "";
+  // 我同意過、還在等別人的入住申請：不寫出來會以為沒按成功
+  const joins = openProposals().filter((p) => p.kind === "join" && !p.waiting.includes(me));
+  const wait = joins.map((p) => `<div class="card small">${p.waiting.length ? t("joinStill", esc(p.data.name), names(p.waiting)) : t("joinSoon", esc(p.data.name))}</div>`).join("");
+  return wait + emptyRoomCard(vacancies().length - joins.length);
+}
+function emptyRoomCard(vacant) {
+  if (vacant <= 0 || !canWrite() || (showWelcome && welcomeInvite) || localStorage.getItem(K.inviteHide)) return "";
   return `<div class="card invite"><b>${t("vacantN", vacant)}</b><p class="muted small">${t("inviteShort")}</p>
     <div class="actions" style="justify-content:flex-start"><button class="teal" data-invite>${t("inviteBtn")}</button><button class="link-btn" data-invite-hide>${t("inviteHide")}</button></div></div>`;
 }
@@ -856,6 +872,7 @@ async function renderChores() {
     <p class="muted small">${t("choresP")}</p>
     <h2>${t("messH")}</h2>
     ${openM.length ? openM.map((m) => messCard(m)).join("") : `<div class="card empty">${t("noMess")}</div>`}
+    ${messes().filter((m) => m.cleaned_at && !m.voided).slice(0, 3).map((m) => `<div class="muted small">${t(causersOf(m).join() === String(m.cleaner_id) ? "messSelfDone" : "messDoneBy", messWhere(m), names(causersOf(m)), esc(memberName(m.cleaner_id)), md(m.cleaned_at))}</div>`).join("")}
     <div class="actions" style="justify-content:flex-start"><button class="ghost" data-mess-new ${canWrite() ? "" : "disabled"}>${t("messNewBtn")}</button></div>
     <p class="muted small">${t("messP")}</p>
     <div class="note"><h3>${t("layer2H")}</h3><p class="small" style="margin:4px 0">${t("layer2P")}</p>
@@ -924,9 +941,13 @@ function updateDone() {
     const n = $("#done-form").querySelectorAll("[name=for]:checked").length;
     const payers = [...$("#done-form").querySelectorAll("[name=for]:checked")].filter((x) => Number(x.value) !== me).length;
     p = updSliders($("#sl-wrap [data-sl]"), n ? 1 / n : 0, payers).points;
+    const q = $("#sl-wrap [data-quote]");   // 只為自己做：沒有人要付錢，不用報價
+    if (q) q.hidden = !payers;
   }
   $("#done-sub").textContent = per ? t("doneSubJob", doneChore.defaults?.from ? pts(doneChore.defaults.points) : null) : t("doneSub", pts(doneChore.accrued_points, 2));
   const big = per && p >= doneChore.full_points * 1.5;
+  const D = doneChore.defaults;   // 超過平常 1.5 倍：沉默不算同意（跟伺服器 jobs.ts 同一條規則）
+  if (per && p > +((D?.from ? D.points : doneChore.full_points) * 1.5).toFixed(2)) $("#done-sub").innerHTML += ` <b>${t("overAsk")}</b>`;
   const withMess = !!$("#done-form").querySelector("[name=mess]:checked");
   $("#photo-wrap").hidden = !S.photos_on || (rule === "none" && !big && !withMess);
   if ($("#with-hint")) $("#with-hint").hidden = !$("#done-form").querySelector("[name=with]:checked");
@@ -965,7 +986,7 @@ $("#done-dialog").addEventListener("close", async () => {
   if (withs.length) body.with = withs;
   const files = $("#photo-wrap").hidden ? [] : [$("#ph0").files[0], $("#ph1").files[0]].filter(Boolean);
   const accrued = c.accrued_points;   // 週期型拿到的分數以每天的帳為準（卡片上那個數字）
-  const okMsg = (r) => (per ? (r.job_id ? t("loggedJob", pts(r.points)) : t("loggedSelf", pts(r.points))) : t("logged", pts(body.done_at ? r.points : accrued)));
+  const okMsg = (r) => (per ? (r.job_id ? t("loggedJob", pts(r.points)) : t("loggedSelf", pts(r.points))) : (body.done_at ? r.points : accrued) < 0.05 ? t("loggedZero") : t("logged", pts(body.done_at ? r.points : accrued)));
   if (!files.length) return act(() => post(url, body), okMsg);
   await act(async () => {
     toast(t("uploading", 1, files.length));
@@ -1007,8 +1028,8 @@ function sliderBlock(init = {}, quote = null, plain = false) {
     <div class="field-block slider"><label>${t("slEffort")} <b data-out="r"></b></label>
       <input type="range" data-k="r" min="0" max="2" step="1" value="${at(LV3, init.reluctance, 1)}" aria-label="${t("slEffort")}"></div>
     <div class="suggest-box"><span>${t("slPts")}</span> <b class="num" data-out="p"></b> <span class="muted small" data-out="money"></span></div>
-    ${P2().adapting && !plain ? `<label class="field-block">${t("quoteL")}<input type="number" data-k="q" min="0" max="100000" step="1" inputmode="numeric" value="${quote ?? ""}"></label>
-      <p class="muted small" style="margin-top:0">${t("quoteP")}</p>` : ""}
+    ${P2().adapting && !plain ? `<div data-quote><label class="field-block">${t("quoteL")}<input type="number" data-k="q" min="0" max="100000" step="1" inputmode="numeric" value="${quote ?? ""}"></label>
+      <p class="muted small" style="margin-top:0">${t("quoteP")}</p></div>` : ""}
   </div>`;
 }
 function readSliders(root) {
@@ -1018,7 +1039,7 @@ function readSliders(root) {
   if (q && q.value !== "") o.quote = Math.round(Number(q.value));
   return o;
 }
-const quoteMissing = (root) => !!root?.querySelector("[data-k=q]") && root.querySelector("[data-k=q]").value === "";
+const quoteMissing = (root) => !root?.querySelector("[data-quote]")?.hidden && !!root?.querySelector("[data-k=q]") && root.querySelector("[data-k=q]").value === "";
 /** 更新拉桿旁的文字；share：每個付錢的人付整件事的幾分之幾，payers：幾個人付 */
 function updSliders(root, share = 1, payers = 1) {
   if (!root) return { points: 0 };
@@ -1052,9 +1073,10 @@ function linesForMe() {
 function lineState(j, l) {
   const m = l.final_points != null ? lineMoney(l.final_points, l.share) : null;
   if (j.withdrawn_at || l.state === "withdrawn") return `<span class="chip rejected">${t("jobWithdrawn")}</span>`;
-  if (l.state === "done") return `<span class="chip confirmed">${t("jobHow")[l.how] ?? ""}</span> <span class="num">${t("ptsN", l.final_points)}${l.money != null ? `${COMMA}${money(l.money)}` : m != null ? `${COMMA}≈${money(m)}` : ""}</span>`;
+  const os = lineOffers(j, l), trail = os.length > 1 ? `<span class="muted">${os.map((o) => `${esc(memberName(o.by_id))} ${t("ptsN", o.points)}`).join(" → ")}</span> ` : "";   // 還過價：看得到誰喊了多少
+  if (l.state === "done") return `<span class="chip confirmed">${t("jobHow")[l.how] ?? ""}</span> ${trail}<span class="num">${t("ptsN", l.final_points)}${l.money != null ? `${COMMA}${money(l.money)}` : m != null ? `${COMMA}≈${money(m)}` : ""}</span>`;
   if (l.state === "vote") return `<span class="chip pending">${t("jobVoting", l.votes)}</span>`;
-  if (l.state === "talk") return `<span class="chip pending">${t("jobTalking")}</span>`;
+  if (l.state === "talk") return `<span class="chip pending">${t("jobTalking")}</span> ${trail}`;
   return `<span class="chip pending">${l.deadline ? t("jobOpen") : t("jobNeedAgree")}</span>`;
 }
 /** 一條要我回應的交易 */
@@ -1130,7 +1152,7 @@ function priceText() {
   const p = P2();
   if (p.adapting) return t("priceAdapting");
   if (p.today != null) return t("priceIs", ppt(p.today));
-  return t("priceSuggested", ppt(p.suggested), p.fix_at ? `${md(p.fix_at)}` : "");
+  return t("priceSuggested", ppt(p.suggested), p.fix_at ? `${md(p.fix_at)}` : "", isOwner());
 }
 
 /** 清單外的事、還價：同一個對話框 */
@@ -1503,7 +1525,7 @@ function rateCard(d) {
     </div>
     ${dr ? `<label class="field-block small">${dr.level < 1 ? t("rateWhy") : t("rateWhyFull")}
         <textarea id="rate-c-${d.done_id}" maxlength="200" rows="2">${esc(dr.comment ?? "")}</textarea></label>
-      <div class="actions">${editing ? `<button class="ghost" data-rate-cancel="${d.done_id}">${t("cancel")}</button>` : ""}
+      <div class="actions"><span class="muted small">${t("rateNotSent")}</span>${editing ? `<button class="ghost" data-rate-cancel="${d.done_id}">${t("cancel")}</button>` : ""}
         <button class="primary" data-rate-send="${d.done_id}" ${w}>${editing ? t("rateUpdate") : t("rateSend")}</button></div>`
       : editing ? "" : `<div class="actions"><button class="link-btn" data-skip="${d.done_id}">${t("skip")}</button></div>`}
   </div>`;
@@ -1523,7 +1545,7 @@ function renderReview() {
     ${jl.length ? `<h2>${t("jobsForMeH")}</h2>${jl.map(([j, l]) => jobCard(j, l)).join("")}` : ""}
     ${messesForMe().length ? `<h2>${t("messForMeH")}</h2><p class="muted small">${t("messVoteHowP")}</p>${messesForMe().map((m) => messCard(m, true)).join("")}` : ""}
     ${me ? `<h2>${t("toRateH")}</h2>
-    <p class="muted small">${n <= 2 ? t("anonTwo") : n <= 4 ? t("anonSmall") : t("anonMany")}${LANG === "zh" ? "" : " "}${t("medianP")}</p>
+    <p class="muted small">${n < 2 ? "" : n === 2 ? t("anonTwo") : n <= 4 ? t("anonSmall") : t("anonMany")}${LANG === "zh" ? "" : " "}${t("medianP")}</p>
     ${list.length ? list.map(rateCard).join("") : `<div class="card empty">${t("nothingToRate")}</div>`}
     ${ratedWait.length ? `<h2>${t("ratedWaitH", ratedWait.length)}</h2><div class="card">${ratedWait.map((d) => {
       const r = myRatings.get(d.done_id);
@@ -1575,6 +1597,7 @@ function billRows(b) {
     if (!D.owe_by) return D.owe != null ? `<div>${t("billWhy", money(D.owe), money(D.done))}</div>` : "";
     return `${D.price != null && D.all_points ? `<p>${t("fPrice", money(D.public_rent), pts(D.all_points, 1), ppt(D.price))}</p>` : ""}
       <div class="why-h"><b>${t("fOwe")}</b><b class="num">${m1(D.owe)}</b></div>${D.owe_by.map((x) => line(esc(dn(x.what)), x.money, t("fPts", pts(x.pts)))).join("")}
+      ${D.lived && D.all_points ? `<p class="muted">${t("fWhyShare", pts(D.all_points, 1), pts(D.owe_points, 1), D.lived)}</p>` : ""}
       <div class="why-h"><b>${t("fDid")}</b><b class="num">${m1(D.done)}</b></div>${D.did.length ? D.did.map((x) => line(`${md(x.day)} ${esc(dn(x.what))}`, x.money,
         [t("fPts", pts(x.pts)), x.n > 1 ? t("fShare", x.n) : "", x.f < 1 ? t("fRated", Math.round(x.f * 100)) : ""].filter(Boolean).join(sep))).join("") : `<div class="muted">${t("fDidNone")}</div>`}
       <p>${t("fNet", m1(D.owe), m1(D.done), m1(Math.round(D.owe) - Math.round(D.done)))}</p>`;
@@ -1658,7 +1681,7 @@ function finalCard(f) {
 /** 付房東的錢收齊了沒；還差的話誰都可以先墊，代收人之後收到錢先還墊的人 */
 function rentCard(m) {
   const coll = S.books.collector_id, bills = [...S.books.bills, ...S.books.unpaid_bills].filter((b) => b.period_id === m.period_id);
-  const wait = payRows((p) => p.period_id === m.period_id && p.kind !== "bill" && p.confirmed_at == null), late = bills.filter((b) => b.rest > 0);
+  const wait = payRows((p) => p.period_id === m.period_id && p.kind !== "bill" && p.confirmed_at == null), late = bills.filter((b) => b.rest > 0 && !claimsOf(b.member_id, b.period_id).length);   // 說付了、等確認的列在下面
   const one = bills[0], old = one && m.period_id !== S.books.period?.period_id;
   // 期中改過房租或換過房間：已經繳過的人差額下一期才補，所以帳單加起來跟要付房東的不一樣
   const diff = old || !one || S.books.period_due == null ? 0 : S.books.period_due - bills.reduce((a, b) => a + b.base, 0);
@@ -1667,6 +1690,7 @@ function rentCard(m) {
     <div class="kv"><div><span>${t("rentNeed")}</span><b class="num">${cash(m.rent + diff)}</b></div><div><span>${t("rentGot")}</span><b class="num">${cash(m.received)}</b></div>
       ${m.lent ? `<div><span>${t("rentLent")}</span><b class="num">${cash(m.lent)}</b></div>` : ""}<div><span>${t("rentMissing")}</span><b class="num">${cash(Math.max(0, m.gap + diff))}</b></div></div>
     ${diff ? `<p class="muted small">${t(diff > 0 ? "rentLater" : "rentExtra", cash(Math.abs(diff)), !!S.books.dissolve_on)}</p>` : ""}
+    ${me === coll && !old ? `<p class="muted small">${t(m.gap + diff > 0 ? "rentCollect" : "rentReady")}</p>` : ""}
     ${late.length ? `<p class="muted small">${t("rentLate", late.map((b) => `${esc(memberName(b.member_id))} ${money(b.rest)}`).join(SEP))}${canWrite() && late.some((b) => b.member_id !== me) ? ` <button class="link-btn" data-remind="bill:${m.period_id}:${late.filter((b) => b.member_id !== me).map((b) => b.member_id).join(",")}">${t("remindBtn")}</button>` : ""}</p>` : ""}
     ${m.out.map((x) => `<div class="muted small">${t("lentBy", esc(memberName(x.member_id)), cash(x.amount))}</div>`).join("")}
     ${wait.map(claimLine).join("")}
@@ -1679,7 +1703,7 @@ function payLog() {
   if (!list.length) return "";
   return `<details class="more" ${keepOpen("paylog")}><summary>${t("payLogH", list.length)}</summary><div class="card">${list.map((p) => {
     const give = p.amount > 0 ? p.member_id : S.books.collector_id, get = receiverOf(p), mine = canWrite() && (me === p.member_id || me === S.books.collector_id);
-    return `<div class="review-item"><div class="small">${md(p.created_at)} ${t("payLogLine", esc(memberName(give)), esc(memberName(get)), cash(Math.abs(p.amount)), howOf(p))}
+    return `<div class="review-item"><div class="small">${md(p.created_at)} ${give === get ? t("payLogOwn", esc(memberName(give)), cash(Math.abs(p.amount))) : t("payLogLine", esc(memberName(give)), esc(memberName(get)), cash(Math.abs(p.amount)), howOf(p))}
       <span class="chip ${p.voided_at ? "rejected" : p.confirmed_at ? "confirmed" : "pending"}">${t(p.voided_at ? "stVoid" : p.confirmed_at ? "stGot" : "stWait")}</span></div>
       ${mine && !p.voided_at ? `<button class="link-btn" data-pay-undo="${p.payment_id}">${t("undoPay")}</button>` : ""}</div>`;
   }).join("")}</div></details>`;
@@ -1699,7 +1723,7 @@ function renderSettle() {
   const finals = (B.finals || []).filter((f) => f.member_id === me || iCollect), done = new Set(finals.filter((f) => f.status !== "estimate").map((f) => f.member_id));
   const empty = vacancies().length;
   const mine = bill && !done.has(me) ? `<div class="card bill">
-      <div class="bill-total num">${bill.total && !bill.rest ? t("billDone") : big(bill.rest)}</div>
+      <div class="bill-total num">${bill.total && !bill.rest ? t("billDone") : bill.rest > 0 && claimsOf(me, bill.period_id).reduce((a, p) => a + p.amount, 0) >= bill.rest ? t("billClaimed", cash(bill.rest)) : big(bill.rest)}</div>
       <div class="muted small">${coll === me ? t(bill.total >= 0 ? "billSelf" : "billSelfBack") : bill.total >= 0 ? t("billTo", collName) : t("billFrom", collName)}${coll !== me && bill.rest && treatText(bill.rest) ? `${COMMA}${treatText(bill.rest)}` : ""}</div>
       ${partly(bill)}
       ${billRows(bill)}
@@ -1746,7 +1770,7 @@ function renderSettle() {
       <div><span>${kvT[3][0]}</span><b class="num">${Object.keys(B.head_today || {}).length}${kvT[3][1] ? " " + kvT[3][1] : ""}</b></div>
     </div><p class="muted small">${t("priceWhy")}</p><p class="muted small" style="margin-bottom:0">${t("privatePriceL")}${COLON}${priceText()}</p></div>
     ${collector}`}
-    ${B.history.length ? `<h2>${t("periodHistH")}</h2><div class="card">${B.history.map((h) => `<div class="muted small">${t("periodHist", ymd(h.start_day), ymd(addDay(h.end_day, -1)), money(h.fund_after ?? 0))}</div>`).join("")}</div>` : ""}`;
+    ${B.history.length ? `<h2>${t("periodHistH")}</h2><div class="card"><p class="muted small" style="margin-top:0">${t("periodHistP")}</p>${B.history.map((h) => `<div class="muted small">${t("periodHist", ymd(h.start_day), ymd(addDay(h.end_day, -1)), money(h.fund_after ?? 0))}</div>`).join("")}</div>` : ""}`;
 }
 
 // ---------------------------------------------------------------- 相簿
@@ -2295,7 +2319,7 @@ document.addEventListener("click", async (e) => {
       (r) => (r.status === "applied" ? t(prop?.data.scope === "swap" ? "appliedSwap" : "applied") : r.status === "waiting" ? t("appliedWait") : r.status === "rejected" ? t("rejectedToast") : yes ? t("approvedToast") : t("declinedToast")));
   }
   else if (b.dataset.withdraw) act(() => post(`${BASE}/proposals/${b.dataset.withdraw}/withdraw`, {}), t("withdrawn"));
-  else if (b.hasAttribute("data-goto-settle")) { tab = "settle"; localStorage.setItem("tab", tab); renderBanner(); render(); scrollTo(0, 0); }
+  else if (b.hasAttribute("data-goto-settle") || b.hasAttribute("data-goto-review")) { tab = b.hasAttribute("data-goto-settle") ? "settle" : "review"; localStorage.setItem("tab", tab); renderBanner(); render(); scrollTo(0, 0); }
   else if (b.id === "col-go") act(() => post(`${BASE}/collector`, { to: Number($("#col-to").value) }), t("collectorWait", memberName(Number($("#col-to").value))));
   else if (b.id === "col-cancel") act(() => post(`${BASE}/collector`, { to: null }), t("collectorCancel"));
   else if (b.id === "col-accept") act(() => post(`${BASE}/collector`, { accept: true }), t("collectorAcceptBtn"));

@@ -281,7 +281,10 @@ export async function overview(db: Db, h: House, now: number, env: { TRIAL_DAYS?
               (SELECT json_group_array(x.comment) FROM chore_confirm x WHERE x.done_id = d.done_id AND x.comment IS NOT NULL HAVING COUNT(*) > 0))
             END AS comments
      FROM chore_done d JOIN chore_type c ON c.chore_type_id = d.chore_type_id JOIN member m ON m.member_id = d.member_id
-     WHERE c.house_id = ? ORDER BY d.done_at DESC, d.done_id DESC LIMIT 60`, h.house_id);
+     WHERE d.done_id IN (SELECT x.done_id FROM member w JOIN chore_done x ON x.done_id IN (   -- 每個人最近 60 筆，再挑出全家最近 60 筆：不用掃過整個家的歷史
+         SELECT y.done_id FROM chore_done y WHERE y.member_id = w.member_id ORDER BY y.done_at DESC, y.done_id DESC LIMIT 60)
+       WHERE w.house_id = ? ORDER BY x.done_at DESC, x.done_id DESC LIMIT 60)
+     ORDER BY d.done_at DESC, d.done_id DESC`, h.house_id);
   for (const d of done) {
     d.rate_until = d.status === "pending" ? ts((d.recorded_at ?? d.done_at) + RATE_WINDOW) : null;
     d.done_at = ts(d.done_at);

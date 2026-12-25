@@ -1,5 +1,5 @@
 // 自動更新：真的跑 selfhost/update.mts，換真的伺服器和資料檔；只有 systemd 和下載的網站是假的。
-//   node test/update.ts            四組同時跑，每組各自一個資料夾
+//   node test/update.ts            五組同時跑，每組各自一個資料夾
 //   node test/update.ts <組名>     只跑一組
 // 情境：正常換版、新版壞掉、檔案不對、不該換的版本、換到一半斷電、換 Node.js。
 
@@ -12,7 +12,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
-const GROUPS = ["choose", "broken", "power", "node"], group = process.argv[2];
+const GROUPS = ["choose", "broken", "power", "node", "backup"], group = process.argv[2];
 if (!group) {
   const codes = await Promise.all(GROUPS.map((g) => new Promise<number>((done) => {
     const p = spawn(process.execPath, [process.argv[1], g]); let out = "";
@@ -192,6 +192,18 @@ try {
   writeFileSync(at("update.pid"), String(process.pid)); r = await update("--now");
   check("兩個更新不會同時跑", r.code === 1 && /Another update/.test(r.out), r.out);
   check("打包的檔案清單和更新程式裡的一樣", readFileSync(join(ROOT, "selfhost", "pack.sh"), "utf8").includes(PARTS.join(" ")) && readFileSync(join(ROOT, "selfhost", "update.mts"), "utf8").includes(JSON.stringify(PARTS).replaceAll(",", ", ")));
+  }
+
+  if (group === "backup") {   // 每日備份：伺服器一開就檢查一次
+  const p2 = await freePort(), dir = at("bk"), boot = async (f: () => Promise<unknown>) => {
+    const p = spawn(process.execPath, [join(ROOT, "selfhost", "server.ts")], { env: { ...process.env, PORT: String(p2), HOST: "127.0.0.1", DATA: at("data", "b.sqlite"), BACKUP_DIR: dir }, stdio: "ignore" });
+    await until(async () => (await fetch(`http://127.0.0.1:${p2}/api/usage`)).ok); await f(); p.kill("SIGTERM"); await new Promise((r) => p.on("close", r)); };
+  const files = () => (existsSync(dir) ? readdirSync(dir).filter((f) => f.endsWith(".sqlite")) : []);
+  await boot(async () => { await sleep(300); check("還沒有家：不做空的備份", files().length === 0, files());
+    await fetch(`http://127.0.0.1:${p2}/api/demo`, { method: "POST", body: "{}" }); });
+  await boot(() => until(() => files().length > 0));
+  const n = files().map((f) => { const d = new DatabaseSync(join(dir, f), { readOnly: true }); try { return (d.prepare("SELECT COUNT(*) AS n FROM house").get() as any).n; } finally { d.close(); } });
+  check("有家以後：自動備份一份，裡面有那個家", n.join() === "1", n);
   }
 
   const home = (await (await fetch(`http://127.0.0.1:${PORT}/api/h/${token}/overview`)).json()) as any;

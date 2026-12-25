@@ -36,7 +36,7 @@ import { LocalD1, asD1 } from "./d1.ts";
 const ZH = /^zh/i.test(process.env.RR_LANG || process.env.LC_ALL || process.env.LC_MESSAGES || process.env.LANG || Intl.DateTimeFormat().resolvedOptions().locale);
 const m = (en: string, zh: string) => (ZH ? zh : en);
 
-const ROOT = fileURLToPath(new URL("..", import.meta.url));
+const ROOT = fileURLToPath(new URL("..", import.meta.url).href);
 const PUBLIC = join(ROOT, "public");
 const PORT = Number(process.env.PORT || 8787);
 const HOST = process.env.HOST || "0.0.0.0";
@@ -145,6 +145,7 @@ async function backup() {
   const day = new Date().toLocaleDateString("sv-SE");
   const file = join(BACKUP_DIR, `roommate-rent-${day}.sqlite`);
   if (await stat(file).catch(() => null)) return;
+  if (!local.hasHomes()) return;   // 還沒有家：空的備份只會讓人以為有得還原
   await mkdir(BACKUP_DIR, { recursive: true });
   const tmp = file + ".tmp";
   await rm(tmp, { force: true });

@@ -33,7 +33,7 @@ What the installer does:
 
 - If Node.js 24 is missing, it downloads the official build from nodejs.org, checks its SHA-256, and puts it in `/opt/roommate-rent/node`. Your system's own Node.js isn't touched.
 - The app runs as a user called `roommate-rent` that can't log in. It's managed by systemd, so it starts at boot and restarts 3 seconds after a crash.
-- Data is in `/var/lib/roommate-rent/roommate-rent.sqlite`. A copy goes into `backups/` next to it every day, and the last 7 are kept.
+- Data is in `/var/lib/roommate-rent/roommate-rent.sqlite`. A copy goes into `backups/` next to it every day, the first one within 15 minutes of creating a home. The last 7 are kept.
 - Settings are in `/etc/roommate-rent.env`. After changing them, run `sudo systemctl restart roommate-rent`.
 
 | To | Run |
@@ -41,9 +41,13 @@ What the installer does:
 | See if it's running | `systemctl status roommate-rent` |
 | Read the log | `journalctl -u roommate-rent -f` |
 | Update by hand | `git pull && sudo ./selfhost/install-linux.sh` |
-| Turn on automatic updates | Set `AUTO_UPDATE=1` in `/etc/roommate-rent.env` |
+| Turn on automatic updates | `sudo sed -i 's/^AUTO_UPDATE=.*/AUTO_UPDATE=1/' /etc/roommate-rent.env` |
 | See what the last update did | `journalctl -u roommate-rent-update` |
-| Restore a backup | `sudo systemctl stop roommate-rent`, copy the backup over `roommate-rent.sqlite`, delete the `-wal` and `-shm` files next to it, then `sudo systemctl start roommate-rent` |
+| Back up right now | `sudo roommate-rent backup` |
+| See the backups | `sudo roommate-rent backups` |
+| Restore a backup | `sudo roommate-rent restore <file name>` |
+
+Restoring takes the home back to the moment of that backup, so whatever was recorded later disappears. The current data is set aside first, and you're told how to undo it.
 
 ### Updates
 
@@ -83,4 +87,4 @@ node selfhost/server.ts
 
 It prints two addresses: `http://localhost:8787` for this computer, and another one for phones on the same Wi-Fi. The first time, macOS or Windows may ask whether to allow connections. Allow them, or phones can't get in. Keep the computer on and the window open, or your roommates can't open the page.
 
-Data goes into `data/roommate-rent.sqlite`, with daily backups in `data/backups/`. To update, unpack the new version and copy your `data` folder into it. The settings you can change are listed at the top of [server.ts](server.ts).
+Data goes into `data/roommate-rent.sqlite`, with daily backups in `data/backups/`. To restore one, stop the server, copy the backup over `data/roommate-rent.sqlite`, delete the `-wal` and `-shm` files next to it, and start again. To update, unpack the new version and copy your `data` folder into it. The settings you can change are listed at the top of [server.ts](server.ts).

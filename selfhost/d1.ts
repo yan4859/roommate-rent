@@ -99,6 +99,9 @@ export class LocalD1 {
   /** 備份：VACUUM INTO 會在不停機的情況下寫出一份完整、一致的資料檔 */
   backup(file: string) { this.db.prepare("VACUUM INTO ?").run(file); }
 
+  /** 有沒有任何一個家：全空的資料庫不值得備份 */
+  hasHomes(): boolean { return !!this.db.prepare("SELECT 1 FROM house LIMIT 1").get(); }
+
   /** 資料檔有沒有壞：開機時檢查一次 */
   check(): string { return String((this.db.prepare("PRAGMA quick_check").get() as any)?.quick_check ?? "?"); }
 

@@ -21,7 +21,7 @@
 #
 # Remove／移除：
 #   sudo systemctl disable --now roommate-rent roommate-rent-update.timer
-#   sudo rm -rf /opt/roommate-rent /etc/systemd/system/roommate-rent.service /etc/systemd/system/roommate-rent-update.*
+#   sudo rm -rf /opt/roommate-rent /usr/local/bin/roommate-rent /etc/systemd/system/roommate-rent.service /etc/systemd/system/roommate-rent-update.*
 #   Your data stays in /var/lib/roommate-rent.／資料留在 /var/lib/roommate-rent，要不要刪自己決定。
 #
 # Messages follow the system language; force one with RR_LANG=en or RR_LANG=zh.／訊息跟著系統語言，也可以用 RR_LANG 指定。
@@ -111,6 +111,7 @@ PORT="$(grep -E '^PORT=' "$ENV_FILE" | cut -d= -f2)"
 
 # 換版的程式放在 app 外面：它用 root 跑，不能被自動更新換掉（見 update.mts）
 install -m 644 "$SRC/selfhost/update.mts" "$PREFIX/update.mts"
+mkdir -p /usr/local/bin && install -m 755 "$SRC/selfhost/roommate-rent.sh" /usr/local/bin/roommate-rent
 put_app() { RR_LANG="${ZH:+zh}" "$NODE" "$PREFIX/update.mts" --install "$SRC" "$@"; }
 
 [ "${NO_SYSTEMD:-}" = 1 ] && { put_app --no-start; say "$(m "NO_SYSTEMD=1: app copied, no service created" "NO_SYSTEMD=1：只裝程式，不建立服務")"; exit 0; }

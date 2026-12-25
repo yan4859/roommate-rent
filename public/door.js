@@ -17,12 +17,27 @@ function renderDoor(force = false) {
   if (S.view === "guest") wireJoin();
 }
 
+/** 住進這一間、這一天起：每期繳多少、第一期怎麼算、完全不做家事最多多繳多少 */
+function joinCost(r, from) {
+  const h = S.house, n = h.people + 1;
+  // 他住進來以後的公共租金 = 總租金 − 住著的人的房間 − 不加入的人付的 − 這一間
+  const pub = h.total_rent - S.rooms.reduce((a, x) => a + (x === r || x.taken ? x.private_rent : x.outside ?? 0), 0);
+  const pd = String(h.period_day).padStart(2, "0");
+  let end = `${from.slice(0, 8)}${pd}`;
+  if (end <= from) { const d = new Date(`${from.slice(0, 8)}01T00:00:00Z`); d.setUTCMonth(d.getUTCMonth() + 1); end = `${d.toISOString().slice(0, 8)}${pd}`; }
+  const spare = S.rooms.some((x) => x !== r && !x.taken && x.outside == null);
+  return t("joinRent", cash(r.private_rent), cash(pub), n, money(r.private_rent + pub / n), cash(pub + r.private_rent))
+    + [t("joinFirst", dayText(addDay(end, -1))), t("joinMost", cash(Math.max(0, pub) / n)), ...(spare ? [t("joinSpare")] : []), t("joinPayTo")].map((x) => `<br><span class="small">${x}</span>`).join("");
+}
+
 /** 我送出的申請：代碼、幾個人同意了、什麼時候能用 */
 function pendingCard() {
   if (!pending) return "";
   const p = pendingInfo, join = pending.kind === "join";
+  const mine = join && S.view === "guest" && pending.move_in ? S.rooms.find((r) => r.space_id === pending.space_id && !r.taken) : null;
   return `<div class="notice" id="my-pending"><b>${t(join ? "pendingJoinH" : "pendingResetH")}</b>
     ${p ? `<div class="small">${p.status === "waiting" ? t("pendingWait", at(p.apply_at)) : t("pendingVotes", p.yes, p.goal)}</div>` : ""}
+    ${mine ? `<div class="small" style="margin-top:8px"><b>${esc(mine.name)}${COMMA}${t("joinFromDay", dayText(pending.move_in))}</b><br>${joinCost(mine, pending.move_in)}</div>` : ""}
     <p class="small">${t("pendingP")}</p>${codeBox(pending.code, true)}
     <div class="actions"><button class="ghost small-btn" data-withdraw-mine>${t("withdrawMine")}</button></div></div>`;
 }
@@ -77,15 +92,14 @@ function wireJoin() {
   if (!f) return;
   const h = S.house;
   const sync = () => {
-    const r = S.rooms.find((x) => x.space_id === Number(f.space.value)), n = h.people + 1;
+    const r = S.rooms.find((x) => x.space_id === Number(f.space.value));
     f.move_in.min = r.free_from && r.free_from > h.join_from ? r.free_from : h.join_from;
     if (f.move_in.value < f.move_in.min) f.move_in.value = f.move_in.min;
-    // 他住進來以後的公共租金 = 總租金 − 住著的人的房間 − 不加入的人付的 − 這一間
-    const pub = h.total_rent - S.rooms.reduce((a, x) => a + (x === r || x.taken ? x.private_rent : x.outside ?? 0), 0);
-    $("#join-rent").innerHTML = t("joinRent", cash(r.private_rent), cash(pub), n, money(r.private_rent + pub / n));
+    if (f.move_in.value) $("#join-rent").innerHTML = joinCost(r, f.move_in.value);
   };
   sync();
   f.space.addEventListener("change", sync);
+  f.move_in.addEventListener("change", sync);
   // 必勾的同意：提示用網頁自己的文字（瀏覽器內建的提示跟著瀏覽器語言，常常是英文）
   f.agree.addEventListener("invalid", () => f.agree.setCustomValidity(t("agreeNeeded")));
   f.agree.addEventListener("change", () => f.agree.setCustomValidity(""));
@@ -116,7 +130,7 @@ document.addEventListener("submit", async (e) => {
       await load(); scrollTo(0, 0);
     } else {
       const r = await post(`${BASE}/join`, { name, space_id: Number(f.space.value), move_in: f.move_in.value, agree: f.agree.checked, settings_rev: S.house.settings_rev }, null);
-      setPending({ proposal_id: r.proposal_id, code: r.code, kind: "join" });
+      setPending({ proposal_id: r.proposal_id, code: r.code, kind: "join", space_id: Number(f.space.value), move_in: f.move_in.value });
       await load(); toast(t("joinSent")); scrollTo(0, 0);
     }
   } catch (err) { toast(err.message, true); if (err.code === 50832) load(); }

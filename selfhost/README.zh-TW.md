@@ -33,7 +33,7 @@ sudo ./selfhost/install-linux.sh
 
 - 沒有 Node.js 24 就從 nodejs.org 下載官方版（核對 SHA-256），放在 `/opt/roommate-rent/node`，不動系統原本的 Node。
 - 用一個沒有登入權限的使用者 `roommate-rent` 跑，交給 systemd：當掉 3 秒後自動重開、開機自動啟動、記憶體超過 256MB 會被重開。
-- 資料在 `/var/lib/roommate-rent/roommate-rent.sqlite`；每天自動備份一份到旁邊的 `backups/`，留 7 份。
+- 資料在 `/var/lib/roommate-rent/roommate-rent.sqlite`；每天自動備份一份到旁邊的 `backups/`，留 7 份；第一份在建立家之後 15 分鐘內。
 - 設定在 `/etc/roommate-rent.env`，改完 `sudo systemctl restart roommate-rent`。
 
 | 要做的事 | 指令 |
@@ -41,9 +41,13 @@ sudo ./selfhost/install-linux.sh
 | 看有沒有在跑 | `systemctl status roommate-rent` |
 | 看紀錄 | `journalctl -u roommate-rent -f` |
 | 手動更新 | `git pull && sudo ./selfhost/install-linux.sh` |
-| 打開自動更新 | `/etc/roommate-rent.env` 裡設 `AUTO_UPDATE=1` |
+| 打開自動更新 | `sudo sed -i 's/^AUTO_UPDATE=.*/AUTO_UPDATE=1/' /etc/roommate-rent.env` |
 | 看上次更新做了什麼 | `journalctl -u roommate-rent-update` |
-| 從備份還原 | `sudo systemctl stop roommate-rent`，把備份檔複製成 `roommate-rent.sqlite`（刪掉旁邊的 `-wal`、`-shm`），再 `start` |
+| 現在就備份一份 | `sudo roommate-rent backup` |
+| 看有哪些備份 | `sudo roommate-rent backups` |
+| 從備份還原 | `sudo roommate-rent restore <檔名>` |
+
+還原會回到備份的那一刻，之後才記的東西會不見。它會先把現在的資料留一份，並告訴你怎麼反悔。
 
 ### 更新
 
@@ -83,4 +87,4 @@ node selfhost/server.ts
 
 畫面會印出兩個網址：`http://localhost:8787` 給這台電腦自己用，另一個給同一個 Wi-Fi 的手機用。第一次執行時，Mac 或 Windows 會問要不要允許連線，選允許，手機才連得到。電腦要開著、視窗不能關，室友才打得開。
 
-資料在 `data/roommate-rent.sqlite`，每天備份到 `data/backups/`。要換新版，就解壓縮新的，把原本的 `data` 資料夾複製進去。可以用的環境變數寫在 `selfhost/server.ts` 最上面。
+資料在 `data/roommate-rent.sqlite`，每天備份到 `data/backups/`。要還原，就先關掉程式，把備份檔複製成 `data/roommate-rent.sqlite`，刪掉旁邊的 `-wal`、`-shm`，再打開。要換新版，就解壓縮新的，把原本的 `data` 資料夾複製進去。可以用的環境變數寫在 `selfhost/server.ts` 最上面。

@@ -63,7 +63,7 @@ export async function load(db: Db, h: HouseRow, now: number, known?: PeriodRow[]
     db.all<{ done_id: number; chore_type_id: number; member_id: number; done_at: number; status: string; factor: number | null; settled_in: number | null; withs: string }>(
       `SELECT d.done_id, d.chore_type_id, d.member_id, d.done_at, d.status, d.factor, d.settled_in,
          (SELECT json_group_array(w.member_id) FROM chore_done_with w WHERE w.done_id = d.done_id AND w.state = 'yes') AS withs FROM chore_done d
-       JOIN chore_type c ON c.chore_type_id = d.chore_type_id WHERE c.house_id = ? AND c.kind = 'periodic'${kept ? " AND d.settled_in IS NULL" : ""}`, hid),
+       JOIN chore_type c ON c.chore_type_id = d.chore_type_id WHERE c.house_id = ? AND c.kind = 'periodic'${kept ? " AND d.settled_in IS NULL" : ""} ORDER BY d.done_at, d.done_id`, hid),
   ]);
 
   const roomMap: L.Input["rooms"] = new Map();
@@ -274,12 +274,21 @@ async function settleOne(db: Db, h: HouseRow, ld: Loaded, p: L.Period, row: Peri
   const r1 = L.roundAll(layer1, worth - before - others);
   const fund = before + sumMap(r1) + others;
   if (Math.abs(fund - worth) > 2) console.error(`對帳：家 ${h.house_id} ${p.start} 結算後基金 ${fund}，照分數算是 ${worth}`);
+  // 為什麼該做的不是剛好平分：住了幾天、幾天不在家、幾個客人晚
+  const lived = (id: number) => {
+    let days = 0, away = 0, guests = 0;
+    for (let d = p.start; d < p.end; d = addDays(d, 1)) if (residentOn(ld, id, d)) {
+      const a = ld.inp.absent.get(`${id}|${d}`);
+      days++; if (a) away++; if (a !== "lost") guests += ld.inp.guests.get(`${id}|${d}`) ?? 0;
+    }
+    return { days, away, guests };
+  };
   const carry = new Map<number, Carry>();
   for (const id of new Set([...r1.keys(), ...rt.keys(), ...rr.keys(), ...l2.sum.keys(), ...ms.sum.keys()]))
     carry.set(id, { layer1: r1.get(id) ?? 0, layer2: l2.sum.get(id) ?? 0, mess: ms.sum.get(id) ?? 0, trueup: rt.get(id) ?? 0, refund: rr.get(id) ?? 0,
       detail: { period: [p.start, p.end], owe: +(owe.get(id) ?? 0).toFixed(2), done: +(done.get(id) ?? 0).toFixed(2),
         owe_points: +(owePts.get(id) ?? 0).toFixed(3), price: pinfo?.price != null ? +pinfo.price.toFixed(4) : null,
-        done_points: +(donePts.get(id) ?? 0).toFixed(3),
+        done_points: +(donePts.get(id) ?? 0).toFixed(3), lived: lived(id),
         owe_by: [...(oweBy.get(id) ?? new Map<number, { pts: number; money: number }>())].map(([c, x]) => ({ what: choreName.get(c) ?? "", pts: +x.pts.toFixed(3), money: r2(x.money) })),
         did: did.get(id) ?? [], public_rent: pinfo ? r2(pinfo.rent) : null, all_points: pinfo ? r2(pinfo.points) : null,
         actual: partsView(actualParts.get(id), pFull), refund_by: refundBy.get(id) ?? [], base_actual: +(actual.get(id) ?? 0).toFixed(2), base_billed: billed.get(id) ?? 0,

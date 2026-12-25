@@ -1445,6 +1445,12 @@ async function testQueryBudget() {
   const q = await call("POST", `${H2}/proposals`, cs[1], { ops: [{ op: "delete_house" }] });
   for (const c of [cs[0], cs[2], cs[3]]) st = (await call("POST", `${H2}/proposals/${q.proposal_id}/vote`, c, { approve: true })).status;
   check(`最多的一次是 ${what}：${most} 個查詢`, st === "applied" && most <= 50);
+  if (!NODE) {   // 讀的列數只看自己家最近的事，不隨整站有幾個家變多（免費方案一天 500 萬列）
+    const used = async () => (await api("GET", "/api/usage", undefined, NOW)).data.rows_read, houses = (await d1.prepare("SELECT COUNT(*) AS n FROM house").first<any>())!.n;
+    const x = (await api("POST", "/api/demo", {}, NOW, "61.1.1.2")).data, open = async () => { let r: any; do r = await api("GET", `/api/h/${x.token}/overview`, undefined, NOW, "61.1.1.2", x.members[0].code); while (r.data.again); };
+    const a = await used(); await open(); const b = await used(); await open(); const c = await used();
+    check(`站上有 ${houses} 個家時，試玩第一次打開讀 ${b - a} 列、之後每次 ${c - b} 列`, c > b && b - a < 5000 && c - b < 1500);
+  }
 }
 
 async function testRobust() {

@@ -52,14 +52,15 @@ export async function suggestStmts(db: Db, h: HouseRow, now: number, end: string
 export type JobIn = { chore_type_id?: number | null; done_id?: number | null; title?: unknown; done_at: number;
   minutes: unknown; difficulty: unknown; reluctance: unknown; for: unknown; quote?: unknown; note?: string | null };
 
-/** 拉桿預設值要用的歷史：有別人付錢、從頭到尾沒人還價、沒撤回的紀錄（防慢慢灌水墊高預設） */
+/** 拉桿預設值要用的歷史（每件家事最近 30 次）：有別人付錢、從頭到尾沒人還價、沒撤回的紀錄（防慢慢灌水墊高預設） */
 export async function history(db: Db, h: HouseRow, choreId?: number) {
   return db.all<{ chore_type_id: number; minutes: number; difficulty: number; reluctance: number }>(
-    `SELECT j.chore_type_id, j.minutes, j.difficulty, j.reluctance FROM job j
-     WHERE j.house_id = ? AND j.chore_type_id IS NOT NULL ${choreId ? "AND j.chore_type_id = ?" : ""} AND j.withdrawn_at IS NULL
-       AND EXISTS (SELECT 1 FROM job_line l WHERE l.job_id = j.job_id AND l.state = 'done')
-       AND NOT EXISTS (SELECT 1 FROM job_offer o WHERE o.job_id = j.job_id AND o.side = 'payer')
-     ORDER BY j.done_at DESC LIMIT ${choreId ? 30 : 400}`, ...(choreId ? [h.house_id, choreId] : [h.house_id]));
+    `SELECT j.chore_type_id, j.minutes, j.difficulty, j.reluctance FROM chore_type c JOIN job j ON j.job_id IN (
+       SELECT x.job_id FROM job x WHERE x.chore_type_id = c.chore_type_id AND x.withdrawn_at IS NULL
+         AND EXISTS (SELECT 1 FROM job_line l WHERE l.job_id = x.job_id AND l.state = 'done')
+         AND NOT EXISTS (SELECT 1 FROM job_offer o WHERE o.job_id = x.job_id AND o.side = 'payer')
+       ORDER BY x.done_at DESC, x.job_id DESC LIMIT 30)
+     WHERE c.house_id = ? ${choreId ? "AND c.chore_type_id = ?" : ""} ORDER BY j.done_at DESC, j.job_id DESC`, ...(choreId ? [h.house_id, choreId] : [h.house_id]));
 }
 
 function sliders(b: { minutes: unknown; difficulty: unknown; reluctance: unknown }) {
@@ -259,7 +260,7 @@ export async function due(db: Db, h: HouseRow, now: number) {
        (SELECT json_group_array(json_object('side', o.side, 'points', o.points, 'at', o.at)) FROM job_offer o
          WHERE o.job_id = l.job_id AND (o.payer_id IS NULL OR o.payer_id = l.payer_id)) AS offers,
        (SELECT group_concat(v.side) FROM job_vote v WHERE v.job_id = l.job_id AND v.payer_id = l.payer_id) AS votes
-     FROM job_line l JOIN job j ON j.job_id = l.job_id
+     FROM job_line l CROSS JOIN job j ON j.job_id = l.job_id   -- CROSS JOIN：先找到期的那幾條，再看是不是這個家的
      WHERE j.house_id = ? AND l.state IN ('open', 'talk', 'vote') AND l.deadline IS NOT NULL AND l.deadline <= ? LIMIT 200`, h.house_id, now);
   if (!rows.length) return 0;
   const out = rows.map((r) => {
@@ -272,8 +273,8 @@ export async function due(db: Db, h: HouseRow, now: number) {
   const pick = (k: string) => `(SELECT json_extract(x.value, '$.${k}') FROM json_each(?) x
     WHERE json_extract(x.value, '$.j') = job_line.job_id AND json_extract(x.value, '$.p') = job_line.payer_id)`;
   await db.run(`UPDATE job_line SET state = 'done', final_points = ${pick("pts")}, how = ${pick("how")}, decided_at = ?, deadline = NULL, wait_id = NULL
-    WHERE state IN ('open', 'talk', 'vote') AND EXISTS (SELECT 1 FROM json_each(?) x
-      WHERE json_extract(x.value, '$.j') = job_line.job_id AND json_extract(x.value, '$.p') = job_line.payer_id)`, v, v, now, v);
+    WHERE state IN ('open', 'talk', 'vote') AND job_id IN (SELECT json_extract(value, '$.j') FROM json_each(?)) AND EXISTS (SELECT 1 FROM json_each(?) x
+      WHERE json_extract(x.value, '$.j') = job_line.job_id AND json_extract(x.value, '$.p') = job_line.payer_id)`, v, v, now, v, v);
   return out.length;
 }
 
@@ -310,9 +311,9 @@ export async function forSettle(db: Db, h: HouseRow, end: string, now: number, p
 export const markSettled = (db: Db, periodId: number, lines: { j: number; p: number; m: number }[]) =>
   db.prep(`UPDATE job_line SET settled_in = ?, money = (SELECT json_extract(x.value, '$.m') FROM json_each(?) x
       WHERE json_extract(x.value, '$.j') = job_line.job_id AND json_extract(x.value, '$.p') = job_line.payer_id)
-    WHERE settled_in IS NULL AND EXISTS (SELECT 1 FROM json_each(?) x
+    WHERE settled_in IS NULL AND job_id IN (SELECT json_extract(value, '$.j') FROM json_each(?)) AND EXISTS (SELECT 1 FROM json_each(?) x
       WHERE json_extract(x.value, '$.j') = job_line.job_id AND json_extract(x.value, '$.p') = job_line.payer_id)`,
-    periodId, JSON.stringify(lines), JSON.stringify(lines));
+    periodId, ...Array(3).fill(JSON.stringify(lines)));
 
 // ---------------------------------------------------------------- 給畫面看
 
@@ -321,7 +322,7 @@ export const markSettled = (db: Db, periodId: number, lines: { j: number; p: num
  * 報價只給喊的人自己看（適應期別人看不到），投票只給總共幾人投了；自己的報價和投了哪邊由 mine() 經 /me 給本人。
  */
 export async function overview(db: Db, h: HouseRow, meId: number | null, now: number) {
-  const since = now - 7 * 86400;
+  const since = addDays(dayOf(h.tz, now), -7);
   const rows = await db.all<{ job: string }>(
     `SELECT json_object('job_id', j.job_id, 'doer_id', j.doer_id, 'chore_type_id', j.chore_type_id, 'title', j.title, 'day', j.day,
        'done_at', j.done_at, 'minutes', j.minutes, 'difficulty', j.difficulty, 'reluctance', j.reluctance, 'points', j.points,
@@ -335,8 +336,9 @@ export async function overview(db: Db, h: HouseRow, meId: number | null, now: nu
        'offers', (SELECT json_group_array(json_object('payer_id', o.payer_id, 'side', o.side, 'by_id', o.by_id, 'minutes', o.minutes,
           'difficulty', o.difficulty, 'reluctance', o.reluctance, 'points', o.points, 'at', o.at,
           'quote', CASE WHEN o.by_id = ? THEN o.quote END)) FROM job_offer o WHERE o.job_id = j.job_id)) AS job
-     FROM job j WHERE j.house_id = ? AND (j.created_at >= ? OR EXISTS (SELECT 1 FROM job_line l WHERE l.job_id = j.job_id AND l.settled_in IS NULL AND l.state <> 'withdrawn'))
-     ORDER BY j.done_at DESC LIMIT 100`, meId ?? -1, meId ?? -1, h.house_id, since);
+     FROM job j WHERE j.job_id IN (SELECT x.job_id FROM job x WHERE x.house_id = ? AND x.day >= ?
+         UNION SELECT l.job_id FROM member m JOIN job_line l ON l.payer_id = m.member_id WHERE m.house_id = ? AND l.settled_in IS NULL AND l.state <> 'withdrawn')
+     ORDER BY j.done_at DESC, j.job_id DESC LIMIT 100`, meId ?? -1, meId ?? -1, h.house_id, since, h.house_id);
   return rows.map((r) => {
     const j = JSON.parse(r.job);
     j.lines = JSON.parse(typeof j.lines === "string" ? j.lines : JSON.stringify(j.lines));
