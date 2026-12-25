@@ -48,13 +48,13 @@
 
   <main>
     <div id="banner"></div>
+    <div id="door" hidden></div>
     <section id="tab-chores" class="tab on"></section>
     <section id="tab-presence" class="tab"></section>
     <section id="tab-review" class="tab"></section>
     <section id="tab-settle" class="tab"></section>
     <section id="tab-photos" class="tab"></section>
     <section id="tab-settings" class="tab"></section>
-    <section id="tab-join" class="tab"></section>
   </main>
 </div>
 
@@ -72,6 +72,7 @@
   <form method="dialog" id="done-form">
     <h3 id="done-title"></h3>
     <p class="muted" id="done-sub"></p>
+    <details id="when-wrap" class="more"><summary id="when-l"></summary><div class="form-row"><input type="date" id="when-date" class="grow"><input type="time" id="when-time"></div><p class="muted small" id="when-p"></p></details>
     <div id="sl-wrap" hidden></div>
     <div id="for-wrap" class="field-block" hidden><div class="small" id="for-label"></div><div id="for-list" class="check-list"></div></div>
     <div id="with-wrap" class="field-block" hidden></div>
@@ -93,6 +94,8 @@
 
 <div id="toast" class="toast" role="status" aria-live="polite"></div>
 <script src="/i18n.js"></script>
+<script src="/door.js"></script>
+<script src="/notify.js"></script>
 <script src="/app.js"></script>
 </body>
 </html>

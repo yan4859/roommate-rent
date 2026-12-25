@@ -14,9 +14,9 @@ if (existsSync(file)) { console.error(`已經有 ${file}，樣本不能改`); pr
 const local = new LocalD1(":memory:");
 local.migrate(new URL("../migrations/", import.meta.url).pathname);
 const env = { DB: asD1(local) }, db = new Db(env.DB), now = epoch("Asia/Taipei", 2026, 12, 22, 22);
-const { token } = await createDemo(db, "zh", now);
+const { token, members } = await createDemo(db, "zh", now);
 let o: any;
-do o = await (await handle(new Request(`https://test.local/api/h/${token}/overview`), env, now)).json(); while (o.again);
+do o = await (await handle(new Request(`https://test.local/api/h/${token}/overview`, { headers: { "x-member-code": members[0].code } }), env, now)).json(); while (o.again);
 const h = (await db.first<any>(`SELECT * FROM house WHERE token = ?`, token))!;
 const data = await exportHouse(db, h, now);
 const name = (id: number) => o.members.find((m: any) => m.member_id === id).name;

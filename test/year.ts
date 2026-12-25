@@ -14,7 +14,10 @@
 //   5. 基金不會是負的；到年底重算以前每一期的房租，跟當時結算的一樣
 //   6. 帳單點開的明細：每件家事加起來 = 該做的錢、做的錢
 //   7. 搬走的人的最後結算單：正式金額 = 他還沒標記的帳單加起來
-//   8. 沒有任何動作讓伺服器出錯（規則不允許的回錯誤碼可以）
+//   8. 接著上次結算算，跟從帳本第一天重算，每個數字一樣
+//   9. 繳清的帳單 = 收到的錢加起來；墊的錢不超過缺口
+//  10. 解散後基金剛好退光，每個人結清後刪得掉
+//  11. 沒有任何動作讓伺服器出錯（規則不允許的回錯誤碼可以）
 
 import { spawn } from "node:child_process";
 import { availableParallelism } from "node:os";
@@ -27,6 +30,7 @@ import * as L from "../src/ledger.ts";
 import * as M from "../src/mess.ts";
 import * as R from "../src/rules.ts";
 import * as U from "../src/people.ts";
+import * as Y from "../src/pay.ts";
 import { addDays, dayOf, dayStart } from "../src/time.ts";
 import { LocalD1, asD1 } from "../selfhost/d1.ts";
 
@@ -97,27 +101,35 @@ async function runHouse(seed: number, stat: Stat) {
   type P = { period_id: number; start_day: string; end_day: string; settled_at: number | null; fund_after: number | null };
   const checked = new Set<number>();
   /** 某一期照設定該收的總租金（不靠計算核心：總租金 × 天數 ÷ 完整一期的天數） */
-  const rentOf = (revs: { from_day: string; total_rent: number; period_day: number }[], s: string, e: string) => {
+  const rentOf = (revs: { from_day: string; total_rent: number; period_day: number }[], s: string, e: string, outs: { space_id: number; from_day: string; outside: number | null }[], stop: string | null) => {
     let x = 0;
-    for (let d = s; d < e; d = addDays(d, 1)) { const v = [...revs].reverse().find((y) => y.from_day <= d)!; x += v.total_rent / L.cycleOf(d, v.period_day).len; }
+    for (let d = s; d < e; d = addDays(d, 1)) { const v = [...revs].reverse().find((y) => y.from_day <= d)!; 
+      const out = outs.length ? [...new Set(outs.map((y) => y.space_id))].reduce((a, id) => a + (outs.filter((y) => y.space_id === id && y.from_day <= d).at(-1)?.outside ?? 0), 0) : 0;   // 不加入的人自己付的
+      if (!stop || d < stop) x += (v.total_rent - out) / L.cycleOf(d, v.period_day).len; }
     return x;
   };
   const audit = async (all = false) => {
     const ps = await db.all<P>(`SELECT * FROM period WHERE house_id = ? ORDER BY start_day`, hid);
     const revs = await db.all<{ from_day: string; total_rent: number; period_day: number }>(`SELECT from_day, total_rent, period_day FROM house_rev WHERE house_id = ? ORDER BY from_day`, hid);
+    const outs = await db.all<{ space_id: number; from_day: string; outside: number | null }>(`SELECT r.space_id, r.from_day, r.outside FROM space_rev r JOIN space s ON s.space_id = r.space_id WHERE s.house_id = ? ORDER BY r.from_day`, hid);
+    const stop = (await house()).dissolve_on;
     for (let i = 0; i < ps.length; i++) {
       const p = ps[i], next = ps[i + 1];
       if (p.settled_at == null || (!all && checked.has(p.period_id))) continue;
       checked.add(p.period_id);
       stat["對過的期"] = (stat["對過的期"] ?? 0) + (all ? 0 : 1);
       if (next.start_day !== p.end_day) bad(`期沒有接上：${p.end_day} → ${next.start_day}`);
-      const sum = async (id: number) => (await db.first<Record<string, number>>(`SELECT SUM(base) AS base, SUM(layer1) AS layer1, SUM(layer2) AS layer2, SUM(mess) AS mess,
-        SUM(trueup) AS trueup, SUM(refund) AS refund, SUM(total <> base + layer1 + layer2 + mess + trueup - refund) AS wrong FROM bill_line WHERE period_id = ?`, id))!;
+      const sum = async (id: number) => (await db.first<Record<string, number>>(`SELECT COALESCE(SUM(base), 0) AS base, COALESCE(SUM(layer1), 0) AS layer1, COALESCE(SUM(layer2), 0) AS layer2, COALESCE(SUM(mess), 0) AS mess,
+        COALESCE(SUM(trueup), 0) AS trueup, COALESCE(SUM(refund), 0) AS refund, SUM(total <> base + layer1 + layer2 + mess + trueup - refund) AS wrong FROM bill_line WHERE period_id = ?`, id))!;
       const a = await sum(p.period_id), b = await sum(next.period_id);
       const span = `${p.start_day}～${p.end_day}`;
       if (b.wrong) bad(`${span} 的下一張帳單加總不對`);
-      const rent = Math.round(rentOf(revs, p.start_day, p.end_day) + 1e-7), got = a.base + b.trueup;
-      if (got !== rent) bad(`${span} 房租收了 ${got}，應該是 ${rent}`);
+      const rent = Math.round(rentOf(revs, p.start_day, p.end_day, outs, stop) + 1e-7), got = a.base + b.trueup;
+      // 屋子空著的那幾天沒有人付公共租金：只有真的有空屋日的期才可以少收（不能多收）
+      const lived = await db.all<{ a: string; b: string | null }>(`SELECT move_in AS a, move_out AS b FROM member WHERE house_id = ?`, hid);
+      let empty = false;
+      for (let d = p.start_day; d < p.end_day && !empty; d = addDays(d, 1)) empty = !(stop && d >= stop) && !lived.some((m) => m.a <= d && (m.b == null || d < m.b));
+      if (empty ? got > rent : got !== rent) bad(`${span} 房租收了 ${got}，應該是 ${rent}`);
       if (b.layer2 !== 0) bad(`${span} 第二層加起來是 ${b.layer2}，應該是 0`);
       const before = i ? ps[i - 1].fund_after! : 0, moved = b.layer1 + b.mess - b.refund;
       if (moved !== p.fund_after! - before) bad(`${span} 收進來 ${moved}，基金卻變了 ${p.fund_after! - before}（${before} → ${p.fund_after}）`);
@@ -132,21 +144,70 @@ async function runHouse(seed: number, stat: Stat) {
     }
   };
 
+  /** 兩邊都按：付的人說付了、收的人說收到了 */
+  const settleUp = async (id: number, total: number) => {
+    const h = await house(), c = { member_id: h.collector_id } as any, me = { member_id: id } as any;
+    const [payer, receiver] = total > 0 ? [me, c] : [c, me];
+    if (payer.member_id !== receiver.member_id) await act("說付了", () => Y.pay(db, h, payer, null, id, { method: "cash", total }, now));
+    await act("結清", () => Y.pay(db, h, receiver, null, id, { method: "cash", total }, now));
+  };
+  /** 繳帳單（有時只繳一部分、有時沒人確認、有時按錯改回來）、墊款、還墊款；每次都對：墊的不超過缺口、還的不超過墊的 */
+  const money = async (me: any) => {
+    const h = await house(), c = { member_id: h.collector_id } as any;
+    const b = await db.all<{ period_id: number; member_id: number; total: number }>(`SELECT b.period_id, b.member_id, b.total FROM bill_line b JOIN period p ON p.period_id = b.period_id
+      WHERE p.house_id = ? AND b.paid_at IS NULL AND b.total <> 0 ORDER BY b.period_id DESC LIMIT 12`, hid);
+    const x = b.length ? r.pick(b) : null, w = r.f();
+    if (x && w < 0.55) {
+      const [payer, receiver] = x.total > 0 ? [{ member_id: x.member_id } as any, c] : [c, { member_id: x.member_id } as any];
+      await act("我付了", () => Y.pay(db, h, payer, x.period_id, x.member_id, { method: "cash", ...(r.p(0.4) ? { amount: r.int(1, Math.abs(x.total)) } : {}) }, now));
+      if (r.p(0.8)) await act("收到了", () => Y.pay(db, h, receiver, x.period_id, x.member_id, { method: "cash" }, now));
+    } else if (x && w < 0.85) {
+      const s = await Y.periodMoney(db, h, x.period_id);
+      if (s.room) await act("先墊", () => Y.advance(db, h, me, x.period_id, { amount: r.int(1, s.room) }, now));
+      for (const [id] of s.back) await act("還墊的錢", () => Y.payBack(db, h, c, x.period_id, id, {}, now));
+      for (const y of await db.all<{ payment_id: number; amount: number; member_id: number }>(`SELECT * FROM payment WHERE house_id = ? AND confirmed_at IS NULL AND voided_at IS NULL LIMIT 3`, hid))
+        await act("確認收到", () => Y.confirm(db, h, y.amount > 0 ? c : { member_id: y.member_id } as any, y.payment_id, now));
+      const e = await Y.periodMoney(db, h, x.period_id);
+      if ([...e.back.values()].reduce((a, y) => a + y, 0) > Math.max(0, e.lent)) bad(`要還的比墊的多：${JSON.stringify(e)}`);
+    } else {
+      const y = await db.first<{ payment_id: number }>(`SELECT payment_id FROM payment WHERE house_id = ? AND voided_at IS NULL ORDER BY (payment_id * 7919 + ${r.int(0, 999)}) % 1000 LIMIT 1`, hid);
+      if (y) await act("改回來", () => Y.undo(db, h, c, y.payment_id, now));
+    }
+    const wrong = await db.first<{ n: number }>(`SELECT COUNT(*) AS n FROM bill_line b JOIN period p ON p.period_id = b.period_id WHERE p.house_id = ? AND b.total <> 0
+      AND (b.paid_at IS NOT NULL) <> (b.total = COALESCE((SELECT SUM(y.amount) FROM payment y WHERE y.period_id = b.period_id AND y.member_id = b.member_id AND y.kind = 'bill' AND y.confirmed_at IS NOT NULL AND y.voided_at IS NULL), 0))`, hid);
+    if (wrong!.n) bad("帳單標成繳清，但收到的錢加起來不對");
+  };
   const open = async () => {
+    for (let i = 0; i < 4; i++) if (!await act("時間到的提案", async () => await G.due(db, await house(), now))) break;
     const h = await house(), o = await act("打開網頁", () => H.overview(db, h, now, env as any));
     for (const f of o?.books?.finals ?? []) if (f.status !== "estimate") {
-      const due = (await db.first<{ n: number }>(`SELECT COALESCE(SUM(b.total), 0) AS n FROM bill_line b JOIN period p ON p.period_id = b.period_id WHERE p.house_id = ? AND b.member_id = ? AND b.paid_at IS NULL`, hid, f.member_id))!.n;
+      const due = (await db.first<{ n: number }>(`SELECT COALESCE(SUM(b.total - COALESCE((SELECT SUM(y.amount) FROM payment y WHERE y.period_id = b.period_id AND y.member_id = b.member_id AND y.kind = 'bill' AND y.confirmed_at IS NOT NULL AND y.voided_at IS NULL), 0)), 0) AS n
+        FROM bill_line b JOIN period p ON p.period_id = b.period_id WHERE p.house_id = ? AND b.member_id = ? AND b.paid_at IS NULL`, hid, f.member_id))!.n;
       if (due !== f.total) bad(`室友 ${f.member_id} 的最後結算單 ${f.total}，沒標記的帳單加起來 ${due}`);
       stat["最後結算單"] = (stat["最後結算單"] ?? 0) + 1;
-      if (f.status === "final" && r.p(0.3)) await act("結清", () => U.markFinal(db, h, { member_id: f.member_id } as any, f.member_id, { method: "cash", total: f.total }, now));
+      if (f.status === "final" && r.p(0.3)) await settleUp(f.member_id, f.total);
     }
     if (alarm) { const a = alarm; alarm = null; bad(a); } await audit();
+    // 從上次結算接著算，跟從帳本第一天重算，每個數字都要一樣
+    if (o && r.p(0.25)) {
+      const h2 = await house(), x = await B.snapshot(db, h2, now), y = await B.snapshot(db, h2, now, undefined, true);
+      const near = (a: number, b: number) => Math.abs(a - b) < 1e-5;
+      if (Math.abs(x.fund - y.fund) > 1) bad(`接著算的基金 ${x.fund}，重算是 ${y.fund}`);
+      for (const [c, a] of x.accrued) if (!near(a.pts, y.accrued.get(c)?.pts ?? 0) || !near(a.money, y.accrued.get(c)?.money ?? 0)) {
+        if (x.ld.chores.find((k) => k.chore_type_id === c)?.refunded_in == null) bad(`家事 ${c} 接著算 ${JSON.stringify(a)}，重算是 ${JSON.stringify(y.accrued.get(c))}`); }
+      for (const [k, a] of Object.entries(y.live)) { const b = x.live[Number(k)] ?? { owe: 0, done: 0 };
+        if (!near(a.owe, b.owe) || !near(a.done, b.done)) bad(`室友 ${k} 接著算 ${JSON.stringify(b)}，重算是 ${JSON.stringify(a)}`); }
+      for (const [d, a] of y.led.days) { const b = x.led.days.get(d);   // 每一天每個人的基本房租（含通知期）
+        if (d >= x.ld.first && b) for (const [k, v] of a.base) if (!near(v, b.base.get(k) ?? 0)) bad(`${d} 室友 ${k} 的房租接著算 ${b.base.get(k)}，重算是 ${v}`); }
+      stat["兩種算法一樣"] = (stat["兩種算法一樣"] ?? 0) + (x.ld.first > x.ld.origin ? 1 : 0);
+    }
   };
 
   // ---- 一天一天過
   const end = addDays(from, 366);
-  let skipUntil = "";
+  let skipUntil = "", ended = false;
   for (let d = addDays(from, r.p(0.5) ? 0 : 1); d < end; d = addDays(d, 1)) {
+    if (ended) break;
     if (d < skipUntil) continue;
     if (r.p(0.006)) skipUntil = addDays(d, r.int(5, 75));   // 好一陣子沒人打開
     now = Math.max(now + 60, dayStart(TZ, d) + r.int(0, 3) * 3600);
@@ -158,7 +219,11 @@ async function runHouse(seed: number, stat: Stat) {
       const h = await house();
       const living = await db.all<{ member_id: number; name: string; move_in: string; move_out: string | null }>(
         `SELECT member_id, name, move_in, move_out FROM member WHERE house_id = ? AND move_in <= ? AND (move_out IS NULL OR move_out > ?)`, hid, d, d);
-      if (!living.length) bad("沒有人住了");
+      if ((await house()).dissolve_on && !living.length) { ended = true; break; }
+      if (!living.length) {   // 前一位搬走了、下一位還沒到：空幾天，那幾天的房租沒有人能收
+        if (!await db.first(`SELECT 1 AS x FROM member WHERE house_id = ? AND move_in > ?`, hid, d)) bad("沒有人住了");
+        break;
+      }
       const me = r.pick(living) as any, other = r.pick(living) as any;
       const slide = () => ({ minutes: r.pick([5, 10, 20, 30, 60, 90, 120, 180]), difficulty: r.pick([1, 1.3, 1.6]), reluctance: r.pick([1, 1.3, 1.6]), quote: r.int(0, 400) });
       const chores = await db.all<{ chore_type_id: number; kind: string }>(`SELECT chore_type_id, kind FROM chore_type WHERE house_id = ? AND active_to IS NULL`, hid);
@@ -170,12 +235,15 @@ async function runHouse(seed: number, stat: Stat) {
         for (const m of living) if (m.member_id !== by.member_id) {
           const q = await db.first<{ status: string }>(`SELECT status FROM proposal WHERE proposal_id = ?`, p.proposal_id);
           if (q!.status !== "open") break;
-          try { await G.vote(db, h, m as any, p.proposal_id, !r.p(0.03), now); } catch (e) { if (!(e instanceof AppError)) throw e; }
+          if (r.p(0.35)) continue;   // 沒回應
+          try { await G.vote(db, h, m as any, p.proposal_id, !r.p(0.2), now); } catch (e) { if (!(e instanceof AppError)) throw e; }
         }
-        const q = await db.first<{ status: string }>(`SELECT status FROM proposal WHERE proposal_id = ?`, p.proposal_id);
-        if (q!.status === "open") await db.run(`UPDATE proposal SET status = 'withdrawn', closed_at = ? WHERE proposal_id = ?`, now, p.proposal_id);
+        const q = await db.first<{ status: string; apply_at: number | null }>(`SELECT status, apply_at FROM proposal WHERE proposal_id = ?`, p.proposal_id);
+        stat["等生效日"] = (stat["等生效日"] ?? 0) + (q!.apply_at != null ? 1 : 0);
+        if (q!.status === "open" && q!.apply_at == null && r.p(0.4)) await db.run(`UPDATE proposal SET status = 'withdrawn', closed_at = ? WHERE proposal_id = ?`, now, p.proposal_id);
       });
       const owner = living.find((m) => m.member_id === (h as any).owner_id) as any;
+      if (r.p(0.12)) await money(me);
       if (r.p(0.3)) await act("看到了", () => U.seen(db, h, me.member_id, now));
       if (r.p(0.15)) {
         const w = await db.all<{ done_id: number; member_id: number }>(`SELECT w.done_id, w.member_id FROM chore_done_with w JOIN chore_done d ON d.done_id = w.done_id JOIN chore_type c ON c.chore_type_id = d.chore_type_id
@@ -235,7 +303,7 @@ async function runHouse(seed: number, stat: Stat) {
       else if (x < 95.6) {
         const rooms = await db.all<{ space_id: number }>(`SELECT space_id FROM space WHERE house_id = ? AND kind = 'private' AND owner_id IS NULL`, hid);
         if (rooms.length) await act("新室友", async () => {
-          const p = await G.requestJoin(db, h, { agree: true, settings_rev: (h as any).settings_rev, name: "人" + names++, space_id: r.pick(rooms).space_id, move_in: addDays(d, r.int(0, 25)) }, now);
+          const p = await G.requestJoin(db, h, { agree: true, settings_rev: (h as any).settings_rev, name: "人" + names++, space_id: r.pick(rooms).space_id, move_in: addDays(d, r.p(0.5) ? -r.int(0, 25) : r.int(0, 25)) }, now);
           for (const m of living) { const q = await db.first<{ status: string }>(`SELECT status FROM proposal WHERE proposal_id = ?`, p.proposal_id); if (q!.status === "open") await G.vote(db, h, m as any, p.proposal_id, true, now); }
           const q = await db.first<{ status: string }>(`SELECT status FROM proposal WHERE proposal_id = ?`, p.proposal_id);
           if (q!.status !== "applied") { await db.run(`UPDATE proposal SET status = 'withdrawn', closed_at = ? WHERE proposal_id = ? AND status = 'open'`, now, p.proposal_id); throw new AppError(0, q!.status); }
@@ -245,6 +313,12 @@ async function runHouse(seed: number, stat: Stat) {
       else if (x < 96.6) {
         const o = { member_id: h.collector_id } as any;
         await act("換代收人", async () => { await U.handOverCollector(db, h, o, { to: other.member_id }, now); await U.handOverCollector(db, await house(), other, { accept: true }, now); });
+      } else if (x < 96.8) await act("撤回家事", async () => {
+        const q = await db.all<{ done_id: number; member_id: number }>(`SELECT d.done_id, d.member_id FROM chore_done d JOIN chore_type c ON c.chore_type_id = d.chore_type_id WHERE c.house_id = ? ORDER BY d.done_id DESC LIMIT 6`, hid);
+        if (q.length) { const t = r.pick(q); await R.undoChore(db, h, t.done_id, t.member_id, now); } });
+      else if (x < 97.05) {
+        const sp = await db.all<{ space_id: number }>(`SELECT space_id FROM space WHERE house_id = ? AND kind = 'private' AND owner_id IS NOT ?`, hid, me.member_id);
+        if (sp.length) await propose("換房間", me, [{ op: "swap", member_id: me.member_id, space_id: r.pick(sp).space_id }]);
       } else if (x < 97.2 && owner) await act("換主人", async () => { const p = await G.proposeOwner(db, h, owner, { member_id: other.member_id, to: other.member_id }, now); await G.vote(db, h, other, p.proposal_id, true, now); });
       else if (x < 98) await propose("改家事", me, [r.p(0.4) || !chores.length ? { op: "chore_add", name: "新事" + seed + "_" + now, kind: r.p(0.8) ? "periodic" : "per_use", interval_days: r.pick([1, 2, 7]), full_points: r.int(1, 8) / 2,
           sharers: r.p(0.3) ? living.filter(() => r.p(0.5)).map((m) => m.member_id) : [] }
@@ -253,13 +327,46 @@ async function runHouse(seed: number, stat: Stat) {
         const sp = await db.all<{ space_id: number }>(`SELECT space_id FROM space WHERE house_id = ? AND kind = 'private'`, hid);
         await propose("改設定", owner, [r.pick<any>([
           { op: "house", total_rent: Math.max(1, total + r.int(-20, 30) * 100 + r.int(0, 9)) }, { op: "setting", period_day: r.int(1, 28) }, { op: "setting", floor_ratio: r.int(0, 10) / 10 }, { op: "setting", usage_enabled: r.p(0.7) },
-          { op: "setting", notice_days: r.pick([0, 14, 30, 60]) }, { op: "setting", private_price: r.int(5, 200) }, { op: "space", space_id: r.pick(sp).space_id, private_rent: r.int(10, 90) * 100 }])]);
+          { op: "setting", notice_days: r.pick([0, 14, 30, 60]) }, { op: "setting", private_price: r.int(5, 200) }, { op: "space", space_id: r.pick(sp).space_id, private_rent: r.int(10, 90) * 100, ...(r.p(0.3) ? { when: "this" } : {}) },
+          { op: "space", space_id: r.pick(sp).space_id, outside: r.p(0.7) ? r.int(20, 90) * 100 : null, when: r.pick(["this", "next"]) },
+          { op: "house", total_rent: Math.max(1, total + r.int(-20, 30) * 100), when: "this" }])]);
       }
     }
   }
-  now = dayStart(TZ, addDays(end, 70)) + 3600;   // 最後放著兩個多月，讓還在談的都結束、結算
-  await open(); await open();
-  await audit(true);                              // 從頭再對一次：後來的改動不能動到以前結算過的期
+  if (ended || r.p(0.5)) {   // 一半的家解散（大家都搬走的也是）：基金要退光、每個人都結清、最後刪得掉
+    const h = await house(), today = dayOf(TZ, now), day = addDays(today, r.int(1, 45));
+    const living = await db.all<any>(`SELECT member_id, name, move_in, move_out FROM member WHERE house_id = ? AND (move_out IS NULL OR move_out > ?)`, hid, today);
+    if (!ended && !h.dissolve_on) {
+    const p = await act("解散", () => G.proposeSettings(db, h, living[0], { ops: [{ op: "delete_house", settle: true, day }] }, now));
+    for (const m of living.slice(1)) await act("同意解散", () => G.vote(db, h, m, p.proposal_id, true, now));
+    if ((await house()).dissolve_on !== day) bad(`解散沒有生效：${(await house()).dissolve_on}`);
+    }
+    for (let k = 0; k < 14; k++) { now += 9 * 86400; await open(); await open(); }
+    await audit(true);
+    const last = await db.first<{ fund_after: number }>(`SELECT fund_after FROM period WHERE house_id = ? AND settled_at IS NOT NULL ORDER BY start_day DESC LIMIT 1`, hid);
+    if (Math.abs(last!.fund_after) > 0) bad(`解散結算完基金還剩 ${last!.fund_after}`);
+    // 墊款還完、每個人結清
+    for (let k = 0; k < 3; k++) {
+      for (const { member_id } of await db.all<{ member_id: number }>(`SELECT DISTINCT b.member_id FROM bill_line b JOIN period p ON p.period_id = b.period_id WHERE p.house_id = ? AND b.paid_at IS NULL AND b.total <> 0`, hid)) {
+        const f = (await H.overview(db, await house(), now, env as any)).books.finals.find((y: any) => y.member_id === member_id);
+        if (!f || f.status !== "final") bad(`解散後 ${member_id} 的結算單還不是正式的：${JSON.stringify(f)}`);
+        await settleUp(member_id, f!.total);
+      }
+      const h2 = await house(), c = { member_id: h2.collector_id } as any;
+      for (const { period_id } of await db.all<{ period_id: number }>(`SELECT DISTINCT period_id FROM payment WHERE house_id = ? AND kind = 'advance'`, hid))
+        for (const [id, amt] of (await Y.periodMoney(db, h2, period_id)).back) if (amt) await act("還墊的錢", () => Y.payBack(db, h2, c, period_id, id, {}, now));
+      for (const y of await db.all<{ payment_id: number; amount: number; member_id: number }>(`SELECT * FROM payment WHERE house_id = ? AND confirmed_at IS NULL AND voided_at IS NULL`, hid))
+        await act("確認收到", () => Y.confirm(db, h2, y.amount > 0 ? c : { member_id: y.member_id } as any, y.payment_id, now));
+    }
+    if (await H.stillOpen(db, await house(), now)) bad(`都結清了還不能刪：${JSON.stringify([await B.loose(db, await house()), await Y.allSettled(db, await house()),
+      await db.all(`SELECT period_id, start_day, end_day, settled_at FROM period WHERE house_id = ? ORDER BY start_day DESC LIMIT 3`, hid), await Promise.all((await db.all<any>(`SELECT DISTINCT period_id FROM payment WHERE house_id = ? AND kind = 'advance'`, hid)).map(async (y) => { const z = await Y.periodMoney(db, await house(), y.period_id); return { ...z, out: [...z.out], back: [...z.back] }; })), await db.all(`SELECT * FROM payment WHERE house_id = ? AND ((confirmed_at IS NULL AND voided_at IS NULL) OR (kind <> 'bill' AND voided_at IS NULL))`, hid)])}`);
+    await db.batch(H.deleteStatements(db, hid));
+    stat["解散、結清、刪掉"] = (stat["解散、結清、刪掉"] ?? 0) + 1;
+  } else {
+    now = dayStart(TZ, addDays(end, 70)) + 3600;   // 最後放著兩個多月，讓還在談的都結束、結算
+    await open(); await open();
+    await audit(true);                              // 從頭再對一次：後來的改動不能動到以前結算過的期
+  }
   local.close?.();
 }
 
@@ -280,8 +387,11 @@ else if (process.env.YEAR_WORKER) {
     const c = spawn(process.execPath, [process.argv[1]], { env: { ...process.env, YEAR_WORKER: `${start + i},${per},${w}` }, stdio: ["ignore", "pipe", "inherit"] });
     let s = ""; c.stdout.on("data", (b) => (s += b)); c.on("close", () => { try { ok(JSON.parse(s.trim().split("\n").at(-1)!)); } catch { no(new Error("行程沒有正常結束")); } });
   })));
+  // 以前出過錯的種子，每次都再跑一遍（1260：最後一件家事停用退錢，剛好差 0.5 元時多退了 1 元；3287：兩位室友中間屋子空了兩天；325：最後的帳單正負剛好抵掉，結算單被藏起來、結不清）
+  const again: string[] = [];
+  for (const s of [1260, 3287, 325]) try { await runHouse(s, {}); } catch (e) { again.push((e as Error).message); }
   const stat: Stat = {}; for (const o of outs) for (const [k, v] of Object.entries(o.stat)) stat[k] = (stat[k] ?? 0) + v;
-  const errs = outs.flatMap((o) => o.errs), houses = outs.reduce((a, o) => a + o.count, 0);
+  const errs = [...again, ...outs.flatMap((o) => o.errs)], houses = outs.reduce((a, o) => a + o.count, 0);
   console.log(`${houses} 個隨機的家各跑一年（種子 ${start}～${start + houses - 1}，${((Date.now() - t) / 1000).toFixed(0)} 秒）`);
   console.log(Object.entries(stat).sort((a, b) => b[1] - a[1]).map(([k, v]) => `${k} ${v}`).join("、"));
   if (errs.length) { console.log(`\n✗ ${errs.length} 個家對不起來。`); console.log(errs.map((e) => e.split("\n")[0]).join("\n")); console.log(`\n第一個的經過：\n${errs[0]}`); process.exit(1); }

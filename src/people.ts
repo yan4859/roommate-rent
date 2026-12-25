@@ -4,6 +4,8 @@ import { Db, fail } from "./db.ts";
 import * as B from "./books.ts";
 import * as J from "./jobs.ts";
 import * as M from "./mess.ts";
+import { note } from "./notice.ts";
+import * as G from "./govern.ts";
 import type { Me } from "./auth.ts";
 import { addDays, dayOf, isDay } from "./time.ts";
 
@@ -108,6 +110,7 @@ export async function setGuestRule(db: Db, h: HouseRow, me: Me, body: any, now: 
 /**
  * 搬走 = 本人告知：提出就生效，搬走日之前可以改或取消。
  * 通知期從告知那天算（預設 30 天）：這段期間他原本房間的租金照付，有新室友住進那間就停。
+ * 家主、代收人也一樣：到那天還沒有人接，系統自動轉給住最久的人（govern.ts due）。
  * 把搬走日往前改，通知期從改的那天重算；往後改或取消，通知期照舊。
  */
 export async function announceMoveOut(db: Db, h: HouseRow, me: Me, body: any, now: number) {
@@ -118,27 +121,29 @@ export async function announceMoveOut(db: Db, h: HouseRow, me: Me, body: any, no
      LEFT JOIN space s ON s.owner_id = m.member_id WHERE m.member_id = ? AND m.house_id = ?`, me.member_id, h.house_id);
   if (!m) fail(50301, "找不到這位室友");
   if (m!.move_out && m!.move_out <= today) fail(50302, "你已經搬走了");
-  const owner = await db.first<{ owner_id: number; collector_id: number | null }>(`SELECT owner_id, collector_id FROM house WHERE house_id = ?`, h.house_id);
   if (cancel) {
     if (!m!.move_out) fail(51221, "你沒有要搬走");
-    await db.run(`UPDATE member SET move_out = NULL, notice_day = NULL, notice_end = NULL, hold_room = NULL WHERE member_id = ?`, me.member_id);
+    await db.run(`UPDATE member SET move_out = NULL, notice_day = NULL, notice_end = NULL, hold_room = NULL, fixed_rent = NULL, fixed_from = NULL WHERE member_id = ?`, me.member_id);
+    await B.syncEnd(db, h);
     return { ok: true };
   }
   const day = String(body?.day ?? "");
   if (!isDay(day)) fail(50303, "搬走日格式不對");
   if (day <= today) fail(51222, "搬走日要在今天之後（今天還住著）");
   if (day <= m!.move_in) fail(50304, "搬走日要在入住日之後");
-  if (owner!.owner_id === me.member_id) fail(50804, "主人搬走前要先把主人轉給別人");
-  if (owner!.collector_id === me.member_id) fail(51223, "代收人搬走前要先把代收人轉給別人");
   const rs = await B.revs(db, h);
-  const days = B.revAt(rs, today).notice_days;
+  // 改動是靠過半通過、他反對或沒看到的：看到後 7 天內告知搬走，通知期和房租照舊的算（不然過半的人可以把他困住）
+  const g = await db.first<{ days: number | null; rent: number | null; from: string | null }>(`SELECT MIN(notice_days) AS days, MIN(rent) AS rent, MIN(rent_from) AS "from"
+    FROM rule_guard WHERE member_id = ? AND (until IS NULL OR until > ?)`, me.member_id, now);
+  const cur = B.revAt(rs, today).notice_days, days = Math.min(cur, g?.days ?? cur);
   // 第一次告知、或往前改：通知期從今天起算；往後改：通知期不變（告知很遠再往前改躲不掉）
   const restart = !m!.move_out || day < m!.move_out;
   const noticeDay = restart ? today : m!.notice_day;
   const noticeEnd = restart ? B.noticeEnd(today, days) : m!.notice_end;
-  await db.run(`UPDATE member SET move_out = ?, notice_day = ?, notice_end = ?, hold_room = ? WHERE member_id = ?`,
-    day, noticeDay, noticeEnd, m!.room ?? m!.hold_room, me.member_id);
-  return { ok: true, notice_end: noticeEnd };
+  await db.run(`UPDATE member SET move_out = ?, notice_day = ?, notice_end = ?, hold_room = ?, fixed_rent = COALESCE(?, fixed_rent), fixed_from = COALESCE(?, fixed_from) WHERE member_id = ?`,
+    day, noticeDay, noticeEnd, m!.room ?? m!.hold_room, g?.rent ?? null, g?.from ?? null, me.member_id);
+  await B.syncEnd(db, h);
+  return { ok: true, notice_end: noticeEnd, kept: g?.days != null || g?.rent != null };
 }
 
 /**
@@ -165,6 +170,11 @@ export async function handOverCollector(db: Db, h: HouseRow, me: Me, body: any, 
   const cur = await db.first<{ collector_id: number | null; collector_next: number | null }>(
     `SELECT collector_id, collector_next FROM house WHERE house_id = ?`, h.house_id);
   const today = dayOf(h.tz, now);
+  if (body?.received === true) {   // 自動接手的代收人：收到前一位手上的基金了
+    if (cur!.collector_id !== me.member_id) fail(51232, "只有現在的代收人能交接");
+    await db.run(`UPDATE house SET fund_with = NULL WHERE house_id = ?`, h.house_id);
+    return { ok: true };
+  }
   if (body?.accept === true) {
     if (cur!.collector_next !== me.member_id) fail(51231, "沒有要交接給你的代收人");
     await db.run(`UPDATE house SET collector_id = ?, collector_next = NULL WHERE house_id = ?`, me.member_id, h.house_id);
@@ -175,45 +185,12 @@ export async function handOverCollector(db: Db, h: HouseRow, me: Me, body: any, 
   const to = Number(body.to);
   const t = await db.first(`SELECT 1 AS x FROM member WHERE member_id = ? AND house_id = ? AND move_in <= ? AND move_out IS NULL`, to, h.house_id, today);
   if (!t || to === me.member_id) fail(51233, "要交接給還住著、沒有要搬走的室友");
-  await db.run(`UPDATE house SET collector_next = ? WHERE house_id = ?`, to, h.house_id);
+  await db.batch([db.prep(`UPDATE house SET collector_next = ? WHERE house_id = ?`, to, h.house_id), note(db, h.house_id, "handover", now, { to, by: me.member_id })]);
   return { ok: true };
 }
 
 // ---------------------------------------------------------------- 看到了
 
-/** 他打開 App：等他回應的交易、勾到他的髒亂，從現在起最多再等 48 小時 */
+/** 他打開 App：等他回應的交易、勾到他的髒亂，從現在起最多再等 48 小時；提案的 7 天也從這時起算；有人說他失聯的自動取消 */
 export const seen = (db: Db, h: HouseRow, mid: number, now: number) =>
-  db.batch([...J.seenStmts(db, h, mid, now), ...M.seenStmts(db, h, mid, now)]);
-
-// ---------------------------------------------------------------- 帳單
-
-/** 標記這期繳了（繳的人或代收人都能標）；負的帳單是代收人付他，也由兩人之一標 */
-export async function markBill(db: Db, h: HouseRow, me: Me, periodId: number, memberId: number, method: string, now: number) {
-  if (!["transfer", "cash", "treat"].includes(method)) fail(50604, "付款方式要是轉帳、現金或請客");
-  const b = await db.first<{ paid_at: number | null }>(`SELECT b.paid_at FROM bill_line b JOIN period p ON p.period_id = b.period_id
-    WHERE b.period_id = ? AND b.member_id = ? AND p.house_id = ?`, periodId, memberId, h.house_id);
-  if (!b) fail(50601, "找不到這張帳單");
-  if (b!.paid_at != null) fail(50602, "這張已經標記過了");
-  const c = await db.first<{ collector_id: number | null }>(`SELECT collector_id FROM house WHERE house_id = ?`, h.house_id);
-  if (me.member_id !== memberId && me.member_id !== c!.collector_id) fail(50603, "只有本人或代收人可以標記");
-  await db.run(`UPDATE bill_line SET paid_at = ?, paid_method = ?, marked_by = ? WHERE period_id = ? AND member_id = ?`,
-    now, method, me.member_id, periodId, memberId);
-  return { ok: true };
-}
-
-/** 搬走的人一次結清：還沒標記的帳單全部標記，金額就是最後結算單上那一個數字 */
-export async function markFinal(db: Db, h: HouseRow, me: Me, memberId: number, body: any, now: number) {
-  const method = body?.method;
-  if (!["transfer", "cash", "treat"].includes(method)) fail(50604, "付款方式要是轉帳、現金或請客");
-  const c = await db.first<{ collector_id: number | null }>(`SELECT collector_id FROM house WHERE house_id = ?`, h.house_id);
-  if (me.member_id !== memberId && me.member_id !== c!.collector_id) fail(50603, "只有本人或代收人可以標記");
-  const rows = await db.all<Record<string, any>>(`SELECT b.period_id, b.total FROM bill_line b JOIN period p ON p.period_id = b.period_id
-    WHERE p.house_id = ? AND b.member_id = ? AND b.paid_at IS NULL AND b.total <> 0`, h.house_id, memberId);
-  if (!rows.length) fail(50605, "沒有還沒結清的帳單");
-  // 按下去的那一刻，金額要跟他看到的一樣（中間又結算了一期就重新看）
-  const total = rows.reduce((a, r) => a + r.total, 0);
-  if (Number(body?.total) !== total) fail(50606, "金額剛剛變了，請重新看一次再標記");
-  await db.run(`UPDATE bill_line SET paid_at = ?, paid_method = ?, marked_by = ? WHERE member_id = ? AND paid_at IS NULL
-    AND period_id IN (SELECT value FROM json_each(?))`, now, method, me.member_id, memberId, JSON.stringify(rows.map((r) => r.period_id)));
-  return { ok: true, total };
-}
+  db.batch([...J.seenStmts(db, h, mid, now), ...M.seenStmts(db, h, mid, now), ...G.seenStmts(db, h, mid, now)]);

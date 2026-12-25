@@ -11,6 +11,7 @@ import * as J from "./jobs.ts";
 export type House = {
   house_id: number; token: string; name: string; total_rent: number; start_month: string; tz: string;
   presence_purged_before: string | null; created_at: number; last_active_at: number;
+  via?: string | null;   // 從換掉的舊連結進來的：網址上那串
 };
 
 const round4 = (x: number) => Math.round(x * 1e4) / 1e4;
@@ -68,6 +69,7 @@ export async function completeChore(db: Db, h: House, choreTypeId: number, membe
   if (!living.includes(memberId)) fail(50102, "這位室友那時候不住在這個家");
   if (at < c!.active_from || (c!.active_to != null && at > c!.active_to)) fail(50103, "這件家事那時候沒有啟用");
   if (at > now + 300) fail(50104, "不能登記未來的時間");
+  if (at < now - 300 && Array.isArray(opt.messes) && opt.messes.length) fail(50125, "補登以前做的，不能順便收髒亂");
   const hl = await db.first<{ ledger_from: string | null }>(`SELECT ledger_from FROM house WHERE house_id = ?`, h.house_id);
   if (hl?.ledger_from && day < hl.ledger_from) fail(50113, "那天在帳本開始之前");
   if (await db.first(`SELECT 1 AS x FROM period WHERE house_id = ? AND settled_at IS NOT NULL AND ? >= start_day AND ? < end_day`, h.house_id, day, day))
@@ -184,6 +186,26 @@ export async function completeChore(db: Db, h: House, choreTypeId: number, membe
   return { ...r!, job_id: job?.job_id ?? null, messes, ...(perUse ? { minutes: sl.minutes, difficulty: sl.difficulty, reluctance: sl.reluctance } : {}) };
 }
 
+/** 按錯了：登記的人結算前可以撤回，就當沒登記過（分數還給下一個真的做的人）。幫人做的事連交易一起撤回 */
+export async function undoChore(db: Db, h: House, doneId: number, memberId: number, now: number) {
+  const d = await db.first<{ member_id: number; settled_in: number | null; kind: string; job_id: number | null }>(
+    `SELECT d.member_id, d.settled_in, c.kind, (SELECT j.job_id FROM job j WHERE j.done_id = d.done_id) AS job_id
+     FROM chore_done d JOIN chore_type c ON c.chore_type_id = d.chore_type_id WHERE d.done_id = ? AND c.house_id = ?`, doneId, h.house_id);
+  if (!d) fail(50201, "找不到這筆紀錄");
+  if (d!.member_id !== memberId) fail(50126, "只能撤回自己登記的");
+  if (d!.settled_in != null) fail(50123, "這筆已經結算過了，不能再改");
+  if (d!.job_id != null) {   // 有交易的留著紀錄（標成撤回），不刪
+    await J.withdraw(db, h as any, { member_id: memberId } as any, d!.job_id, now);
+    await db.run(`UPDATE chore_done SET status = 'rejected', factor = 0, points = 0 WHERE done_id = ?`, doneId);
+    return { ok: true };
+  }
+  await db.batch([
+    db.prep(`UPDATE mess SET cleaner_id = NULL, cleaned_at = NULL, clean_done_id = NULL WHERE clean_done_id = ?`, doneId),
+    ...["chore_rating", "chore_confirm", "chore_done_with", "chore_done_for", "chore_photo", "chore_done"].map((t) => db.prep(`DELETE FROM ${t} WHERE done_id = ?`, doneId)),
+  ]);
+  return { ok: true };
+}
+
 /**
  * 被加的人回答「我也有做」或「我沒有」：確認了才平分；結算前都能改，結算時還沒回答的，全部算登記的人的。
  * 一起做的人（還沒回答的也算）不能評這筆，所以改口說「有」時，把他之前評的拿掉。
@@ -272,7 +294,7 @@ export async function finalizeDue(db: Db, h: House, now: number, limit = 200, ze
     `SELECT d.done_id, COALESCE(d.raw_points, d.points) AS raw, c.kind,
             (SELECT group_concat(r.level) FROM chore_rating r WHERE r.done_id = d.done_id) AS levels
      FROM chore_done d JOIN chore_type c ON c.chore_type_id = d.chore_type_id
-     WHERE c.house_id = ? AND d.status = 'pending' AND d.done_at <= ? ORDER BY d.done_at, d.done_id LIMIT ?`,
+     WHERE c.house_id = ? AND d.status = 'pending' AND COALESCE(d.recorded_at, d.done_at) <= ? ORDER BY d.done_at, d.done_id LIMIT ?`,
     h.house_id, now - RATE_WINDOW, limit);
   const simple: { id: number; f: number; p: number; raw: number; st: string }[] = [];
   const zeros: number[] = [];

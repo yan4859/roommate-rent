@@ -40,7 +40,7 @@ sudo ./selfhost/install-linux.sh
 
 家裡以外的地方連得到，有兩個不用開路由器的辦法：
 
-- **Tailscale**（每支手機都要裝 Tailscale App）：`sudo tailscale serve --bg 8787`，之後用 `https://<機器名>.<你的 tailnet>.ts.net` 打開。順便有 https。
+- **Tailscale**（每支手機都要裝 Tailscale App）：`sudo tailscale serve --bg 8787`，之後用 `https://<機器名>.<你的 tailnet>.ts.net` 打開。順便有 https。手機通知要 https 才能用。
 - **Cloudflare Tunnel**（手機不用裝東西，要有自己的網域）：照 Cloudflare 的說明把網址指到 `http://localhost:8787`，`/etc/roommate-rent.env` 裡設 `TRUST_PROXY=1`。
 
 ## 手動執行

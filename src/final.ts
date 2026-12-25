@@ -20,18 +20,18 @@ export type Sheet = {
 };
 
 export function finalSheets(snap: Snap, members: { member_id: number; move_out: string | null; notice_end: string | null; hold_room: number | null }[],
-  jobs: Job[], messes: Mess[], messNet: Map<number, number>, priceAt: (day: string) => number | null): Sheet[] {
+  jobs: Job[], messes: Mess[], messNet: Map<number, number>, priceAt: (day: string) => number | null, loose = false): Sheet[] {   // loose：解散後還有東西沒結束，大家的金額都可能再變
   const P = snap.period, today = snap.ld.today;
   if (!P) return [];
   const out: Sheet[] = [];
   for (const m of members) {
     if (!m.move_out || m.move_out > P.end) continue;   // 還要住到下一期：等最後一期再出
     const id = m.member_id;
-    const bills = [...snap.unpaid, ...snap.bills].filter((b) => b.member_id === id && b.paid_at == null && b.total !== 0)
-      .map((b) => ({ period_id: b.period_id as number, start: b.start_day as string, end: b.end_day as string, total: b.total as number }));
+    const bills = [...snap.unpaid, ...snap.bills].filter((b) => b.member_id === id && b.paid_at == null && b.rest !== 0)
+      .map((b) => ({ period_id: b.period_id as number, start: b.start_day as string, end: b.end_day as string, total: b.rest as number }));
 
     // 第二層：還沒進帳單的（還在談的照最新喊的）
-    let l2 = 0, unknown = false, waiting = false;
+    let l2 = 0, unknown = false, waiting = loose;
     for (const j of jobs) {
       if (j.withdrawn_at) continue;
       for (const l of j.lines) {
@@ -46,7 +46,7 @@ export function finalSheets(snap: Snap, members: { member_id: number; move_out: 
     }
     if (messes.some((x) => x.voided_at == null && ((x.owe_settled_in == null && x.causers.some((c) => c.id === id && !c.removed))
       || (x.cleaned_at != null && x.clean_settled_in == null && (x.cleaner_id === id || x.withs.includes(id)))))) waiting = true;
-    if (snap.ld.recs.some((r) => r.settled_in == null && r.day >= snap.ld.first && (r.member_id === id || r.withs.includes(id)))) waiting = true;
+    if (snap.ld.recs.some((r) => r.settled_in == null && r.day >= snap.ld.origin && (r.member_id === id || r.withs.includes(id)))) waiting = true;
 
     // 這期：住到搬走那天為止該做的 − 做了的；實際住的天數的房租 − 期初預繳的
     const owe = snap.led.owe(P.start, P.end).get(id) ?? 0, live = snap.live[id];
@@ -65,8 +65,8 @@ export function finalSheets(snap: Snap, members: { member_id: number; move_out: 
     // 這期的帳單還有他預繳的房租（通知期還沒過完、或期中才搬走）：期末才補差，還不是正式的
     const final = m.move_out <= P.start && !waiting && !notice && !billed && !trueup;
     const until = m.notice_end && m.notice_end > P.end ? L.periods(P.start, snap.ld.inp.pd, m.notice_end).at(-1)!.end : P.end;
-    if (final && !total && addDays(m.notice_end && m.notice_end > m.move_out ? m.notice_end : m.move_out, 60) < today) continue;   // 結清很久了：不用再顯示
-    out.push({ member_id: id, status: !final ? "estimate" : total ? "final" : "settled", total, ready_on: final ? null : until, bills,
+    if (final && !total && !bills.length && addDays(m.notice_end && m.notice_end > m.move_out ? m.notice_end : m.move_out, 60) < today) continue;   // 結清很久了：不用再顯示。還有帳單、只是正負剛好抵掉的，要留著給人按結清
+    out.push({ member_id: id, status: !final ? "estimate" : total || bills.length ? "final" : "settled", total, ready_on: final ? null : until, bills,
       trueup, layer1, layer2: l2, mess, notice, notice_days: days, notice_end: m.notice_end,
       owe_points: Math.round((snap.led.owePoints(P.start, P.end).get(id) ?? 0) * 10) / 10, done_points: Math.round((live?.done_points ?? 0) * 10) / 10,
       layer2_unknown: unknown });

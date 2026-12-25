@@ -12,6 +12,7 @@
 
 import { Db, fail } from "./db.ts";
 import * as T from "./trade.ts";
+import { note as notify } from "./notice.ts";
 import * as L from "./ledger.ts";
 import type { Me } from "./auth.ts";
 import type { HouseRow } from "./books.ts";
@@ -70,12 +71,6 @@ export function complete(eligible: number[], votes: Ballot[], disputed: number[]
 /** 造成的人怎麼分這筆錢：平分，整數元，加起來剛好是 money */
 export function split(money: number, causers: number[]) {
   return L.roundAll(new Map(causers.map((id) => [id, money / causers.length])));
-}
-
-/** 那天沒有每分價（只有一個人住）就用前一個有價的日子 */
-export function priceBack(price: (d: string) => number | null | undefined, day: string, first: string) {
-  for (let d = day; d >= first; d = addDays(d, -1)) { const p = price(d); if (p != null) return p; }
-  return null;
 }
 
 // ---------------------------------------------------------------- 讀
@@ -186,6 +181,7 @@ export async function report(db: Db, h: HouseRow, me: Me, b: MessIn, now: number
     await db.batch([
       ...causers.map((c) => db.prep(`INSERT INTO mess_causer (mess_id, member_id, seen_at) VALUES (?, ?, ?)`, id, c, c === me.member_id ? now : null)),
       ownVote(db, id, me, k, now),
+      ...causers.filter((c) => c !== me.member_id).map((c) => notify(db, h.house_id, "mess", now, { to: c, by: me.member_id, data: { mess_id: id } })),
       ...photoStmts(db, id, b.photos, "before"),
     ]);
   } catch (e) {

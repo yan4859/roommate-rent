@@ -52,6 +52,7 @@ export type Member = {
   notice_day: Day | null;   // 告知搬走那天
   notice_end: Day | null;   // 通知期最後一天的隔天（告知當下就算好存下來，之後改設定不影響）
   hold_room: number | null; // 通知期間他付租金的房間
+  fixed?: { from: Day; rent: number } | null;   // 沒同意漲房租、7 天內告知搬走：從這天起他的房間照舊的租金
 };
 export type Tenancy = { member: number; space: number; from: Day; to: Day | null };
 export type Chore = {
@@ -62,7 +63,8 @@ export type Rec = { id: number; chore: number; member: number; day: Day; factor:
 
 export type Input = {
   rent: Rev<{ total: number }>[];
-  rooms: Map<number, Rev<{ rent: number }>[]>;   // 所有私人房間的租金（含空房）
+  // 所有私人房間的租金（含空房）。outside = 住的人沒有加入，每月自己付這麼多：這間不算空房，這筆錢從總租金扣掉
+  rooms: Map<number, Rev<{ rent: number; outside?: number | null }>[]>;
   pd: Rev<{ day: number }>[];
   setting: Rev<{ usage: boolean; floor: number }>[];
   members: Member[];
@@ -97,26 +99,34 @@ export function calcDay(inp: Input, d: Day): DayCalc {
   const full = cycleOf(d, pd).len;
   const residents = inp.members.filter((m) => m.move_in <= d && (m.move_out == null || d < m.move_out)).map((m) => m.id);
   const N = residents.length;
-  const total = (at(inp.rent, d)?.total ?? 0) / full;
+  let total = (at(inp.rent, d)?.total ?? 0) / full;
+  for (const revs of inp.rooms.values()) total -= (at(revs, d)?.outside ?? 0) / full;
   const base = new Map<number, number>();
   const add = (id: number, x: number) => base.set(id, (base.get(id) ?? 0) + x);
 
   const room = new Map<number, number>(), hold = new Map<number, number>();
   let rooms = 0, paid = 0;
+  // 沒同意漲房租的人照舊的付，差額由大家分（每分價照新的租金算，不受影響）
+  const rentFor = (id: number, r: number) => {
+    const f = inp.members.find((x) => x.id === id)?.fixed;
+    return f && d >= f.from ? Math.min(r, f.rent / full) : r;
+  };
   for (const [space, revs] of inp.rooms) {
+    if (at(revs, d)?.outside != null) continue;
     const r = (at(revs, d)?.rent ?? 0) / full;
     rooms += r;
     const t = inp.tenancy.find((x) => x.space === space && x.from <= d && (x.to == null || d < x.to) && residents.includes(x.member));
-    if (t) { add(t.member, r); room.set(t.member, (room.get(t.member) ?? 0) + r); paid += r; }
+    if (t) { const y = rentFor(t.member, r); add(t.member, y); room.set(t.member, (room.get(t.member) ?? 0) + y); paid += y; }
   }
   // 通知期：搬走的人繼續付他原本房間那份租金，抵掉大家要分的空房錢，直到通知期結束或有新室友住進那間
   //（原本的室友換進去不算：空出來的變成他原本的房間，搬走的人照付）
   for (const m of inp.members) {
     if (m.hold_room == null || m.move_out == null || m.notice_end == null || d < m.move_out || d >= m.notice_end) continue;
-    const newcomer = inp.tenancy.some((x) => x.space === m.hold_room && x.from <= d && (x.to == null || d < x.to)
+    const newcomer = inp.tenancy.some((x) => x.member !== m.id && x.space === m.hold_room && x.from <= d && (x.to == null || d < x.to)
       && (inp.members.find((y) => y.id === x.member)?.move_in ?? "") > (m.notice_day ?? ""));
-    if (newcomer) continue;
-    const r = (at(inp.rooms.get(m.hold_room) ?? [], d)?.rent ?? 0) / full;
+    const rv = at(inp.rooms.get(m.hold_room) ?? [], d);
+    if (newcomer || rv?.outside != null) continue;
+    const r = rentFor(m.id, (rv?.rent ?? 0) / full);
     add(m.id, r); hold.set(m.id, r); paid += r;
   }
   const pool = total - paid;                 // 公共空間＋空房，由那天住的人分
@@ -170,40 +180,66 @@ export function calcDay(inp: Input, d: Day): DayCalc {
 
 // ---------------------------------------------------------------- 紀錄拿走的分數
 
-export type Claim = { day: Day; pts: number };
+/** 還沒被拿走的一份：某件家事某一天產出的分數、值多少錢、當初誰付的 */
+export type Lot = { pts: number; money: number; share: Map<number, number> };   // share：每個人付了幾元，加起來 = money
+export type Lots = Map<number, Map<Day, Lot>>;   // 家事 → 哪一天 → 那份
+/** 結算時把以前每一天剩下的併成一份，記在這個 key（排在所有日期前面） */
+export const OLD = "*";
+
+export type Claim = { day: Day; pts: number; money: number };
 
 /**
  * 每件家事照完成時間依序：一筆紀錄拿走「到它那天為止、還沒被拿走的分數」× 評分倍數，
  * 打折留下的留在原本那幾天，給下一筆。還在評分的先當滿分算（只給試算看）。
  * 回傳每筆紀錄拿了哪幾天多少分，以及每件家事每天最後還剩多少比例沒人拿。
  */
-export function replay(days: Map<Day, DayCalc>, chores: Chore[], records: Rec[], use: (r: Rec) => boolean = () => true) {
+export function replay(lots: Lots, records: Rec[], use: (r: Rec) => boolean = () => true) {
   const claims = new Map<number, Claim[]>();
   const left = new Map<number, Map<Day, number>>();   // 家事 → 天 → 剩下的比例
   const byChore = new Map<number, Rec[]>();
   for (const r of records) if (use(r)) (byChore.get(r.chore) ?? byChore.set(r.chore, []).get(r.chore)!).push(r);
-  const sorted = [...days.keys()].sort();
-  for (const c of chores) {
-    const rem = new Map<Day, number>();
-    for (const d of sorted) if (days.get(d)!.prod.has(c.id)) rem.set(d, 1);
-    const recs = (byChore.get(c.id) ?? []).sort((a, b) => (a.day < b.day ? -1 : a.day > b.day ? 1 : a.id - b.id));
+  for (const [chore, mine] of lots) {
+    const rem = new Map<Day, number>([...mine.keys()].sort().map((d) => [d, 1]));
+    const recs = (byChore.get(chore) ?? []).sort((a, b) => (a.day < b.day ? -1 : a.day > b.day ? 1 : a.id - b.id));
     for (const r of recs) {
       const f = r.factor ?? 1;
       const out: Claim[] = [];
       for (const [d, x] of rem) {
         if (d > r.day) break;
         if (x <= 0) continue;
-        const pts = x * f * days.get(d)!.prod.get(c.id)!;
-        if (pts > 0) out.push({ day: d, pts });
+        const l = mine.get(d)!;
+        if (x * f * l.pts > 0) out.push({ day: d, pts: x * f * l.pts, money: x * f * l.money });
         rem.set(d, x * (1 - f));
       }
       claims.set(r.id, out);
       for (const [d, x] of rem) if (x <= 1e-12) rem.delete(d);   // 拿完的天不用再看
     }
-    left.set(c.id, rem);
+    left.set(chore, rem);
   }
   return { claims, left };
 }
+
+// ---- 結算過的期不再重算：結算時存下「還沒被拿走的」，下一期從那裡接著算
+
+/** 剩下的份。keep 之後的日子還有沒定案的紀錄要來拿，分開留著；更早的併成一份 */
+export function packLots(lots: Lots, left: Map<number, Map<Day, number>>, end: Day, keepFrom: (chore: number) => Day, skip: Set<number>) {
+  const out: [number, [Day, number, number, [number, number][]][]][] = [];
+  for (const [chore, rem] of left) {
+    if (skip.has(chore)) continue;
+    const mine = new Map<Day, Lot>(), keep = keepFrom(chore);
+    for (const [d, x] of rem) {
+      if (d >= end || x <= 0) continue;
+      const l = lots.get(chore)!.get(d)!, k = d < keep ? OLD : d;
+      const t = mine.get(k) ?? mine.set(k, { pts: 0, money: 0, share: new Map() }).get(k)!;
+      t.pts += x * l.pts; t.money += x * l.money;
+      for (const [id, y] of l.share) t.share.set(id, (t.share.get(id) ?? 0) + x * y);
+    }
+    if (mine.size) out.push([chore, [...mine].map(([k, l]) => [k, l.pts, l.money, [...l.share]])]);
+  }
+  return JSON.stringify(out);
+}
+export const unpackLots = (s: string): Lots => new Map((JSON.parse(s) as any[]).map(([c, ls]) =>
+  [c, new Map(ls.map(([k, pts, money, share]: any) => [k, { pts, money, share: new Map(share) }]))]));
 
 // ---------------------------------------------------------------- 一期的錢
 
@@ -214,7 +250,9 @@ export class Ledger {
   days = new Map<Day, DayCalc>();
   /** 每一期（期初那天）的公共租金、產出分數和每分價 */
   periodInfo = new Map<Day, { rent: number; points: number; price: number | null }>();
-  constructor(inp: Input, first: Day, until: Day) {
+  /** 每件家事每天產出的分數和它的價錢；prev = 以前的期結算後剩下的 */
+  lots: Lots = new Map();
+  constructor(inp: Input, first: Day, until: Day, prev?: Lots) {
     this.inp = inp;
     for (let d = first; d < until; d = addDays(d, 1)) this.days.set(d, calcDay(inp, d));
     // 每分價整期一個：這期的公共租金 ÷ 這期產出的總分。
@@ -233,9 +271,16 @@ export class Ledger {
         if (c) c.price = c.points > 0 ? price : null;
       }
     }
+    for (const c of inp.chores) this.lots.set(c.id, new Map(prev?.get(c.id)));
+    for (const [d, c] of this.days) for (const [chore, pts] of c.prod) {
+      const price = c.price ?? 0;
+      this.lots.get(chore)!.set(d, { pts, money: pts * price, share: new Map([...c.share.get(chore)!].map(([id, w]) => [id, pts * w * price])) });
+    }
   }
 
-  value(c: Claim[]) { return c.reduce((a, x) => a + x.pts * (this.days.get(x.day)?.price ?? 0), 0); }
+  replay(use?: (r: Rec) => boolean) { return replay(this.lots, this.inp.records, use); }
+
+  value(c: Claim[]) { return c.reduce((a, x) => a + x.money, 0); }
 
   /** 某人在 [s, e) 該做的份值多少錢、產出多少分 */
   owe(s: Day, e: Day) {
@@ -301,12 +346,7 @@ export class Ledger {
   /** 剩下沒人拿的分數，照當初每個人該做的份退：rem 是 replay 的 left */
   refund(chore: number, rem: Map<Day, number>) {
     const out = new Map<number, number>();
-    for (const [d, x] of rem) {
-      const c = this.days.get(d);
-      if (!c || c.price == null) continue;
-      const p = c.prod.get(chore) ?? 0;
-      for (const [id, w] of c.share.get(chore) ?? []) out.set(id, (out.get(id) ?? 0) + x * p * w * c.price);
-    }
+    for (const [d, x] of rem) for (const [id, y] of this.lots.get(chore)?.get(d)?.share ?? []) if (y) out.set(id, (out.get(id) ?? 0) + x * y);
     return out;
   }
 
@@ -315,13 +355,20 @@ export class Ledger {
     let f = 0;
     for (const [chore, m] of rem) {
       if (skip.has(chore)) continue;
-      for (const [d, x] of m) {
-        if (d >= e) continue;
-        const c = this.days.get(d);
-        if (c?.price != null) f += x * (c.prod.get(chore) ?? 0) * c.price;
-      }
+      for (const [d, x] of m) if (d < e) f += x * (this.lots.get(chore)?.get(d)?.money ?? 0);
     }
     return f;
+  }
+
+  /** 還沒人拿的分數（到 e 為止）：家事 → 幾分 */
+  waiting(rem: Map<number, Map<Day, number>>, e: Day) {
+    const out = new Map<number, { pts: number; money: number }>();
+    for (const [chore, m] of rem) {
+      const t = { pts: 0, money: 0 };
+      for (const [d, x] of m) if (d < e) { const l = this.lots.get(chore)!.get(d)!; t.pts += x * l.pts; t.money += x * l.money; }
+      out.set(chore, t);
+    }
+    return out;
   }
 }
 

@@ -90,7 +90,8 @@ export function demoData(lang: "zh" | "en", now: number) {
     if (j.chore) Object.assign(out.chore_done.at(-1), { points: pts, raw_points: pts, note: j.note ?? null });
     out.job_offer.push({ offer_id: id, job_id: id, by_id: j.who, side: "doer", minutes: j.m, difficulty: d, reluctance: r, points: pts, at: j.t });
     for (const p of f) if (p !== j.who) out.job_line.push(j.open?.includes(p)
-      ? { job_id: id, payer_id: p, share: 1 / f.length, state: "open", deadline: j.t + T.UNSEEN_WINDOW, wait_id: p }
+      ? { job_id: id, payer_id: p, share: 1 / f.length, state: "open", wait_id: p, ask_over: (j.usual ?? pts) * T.ASK_OVER,
+          deadline: pts > (j.usual ?? pts) * T.ASK_OVER ? null : j.t + T.UNSEEN_WINDOW }
       : { job_id: id, payer_id: p, share: 1 / f.length, state: "done", final_points: pts, how: "agree", decided_at: j.t + 3600 });
   };
   for (const [d, who] of [[3, 1], [9, 3], [18, 1], [25, 2]]) job({ chore: DISH, who, t: at(D(d), 20, 30), m: 10 });

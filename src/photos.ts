@@ -78,7 +78,7 @@ export async function readDoneForm(req: Request) {
   let forIds: unknown = null;
   if (str("for")) { try { forIds = JSON.parse(str("for")!); } catch { fail(51102, "上傳的格式不對"); } }
   return { qty: str("qty") == null ? undefined : Number(str("qty")), note: str("note"), outsourced: str("is_outsourced") === "1",
-    forIds, photos, minutes: str("minutes") ?? undefined, difficulty: str("difficulty") ?? undefined,
+    forIds, photos, doneAt: str("done_at"), minutes: str("minutes") ?? undefined, difficulty: str("difficulty") ?? undefined,
     reluctance: str("reluctance") ?? undefined, quote: str("quote") ?? undefined, messes: json(form!, "messes"), withIds: json(form!, "with") };
 }
 

@@ -171,7 +171,7 @@ td.r, th.r { text-align: right; }
 /* ---------------------------------------------------------------- 表單 */
 .form-row { display: flex; gap: 10px; flex-wrap: wrap; align-items: end; }
 .form-row label { display: flex; flex-direction: column; gap: 4px; font-size: 13px; color: var(--ink-2); }
-input[type=text], input[type=number], input[type=date], input[type=month], select {
+input[type=text], input[type=password], input[type=number], input[type=date], input[type=month], select {
   border: 1px solid var(--rule-strong); background: #fff; border-radius: 10px; padding: 0 12px; min-height: 48px; min-width: 0; font-size: 16px; }
 input:focus, select:focus { border-color: var(--blue); outline: none; box-shadow: 0 0 0 3px var(--blue-soft); }
 .switch { display: flex; align-items: center; gap: 10px; cursor: pointer; }
@@ -388,3 +388,20 @@ body.busy, body.busy button { cursor: progress; }
 /* 試玩中 */
 .demo-bar { display: grid; gap: 6px; }
 .demo-roles { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+
+/* ---------------------------------------------------------------- 還不是室友的畫面、付款確認、最近發生的事 */
+#app.outside main { padding-bottom: 40px; max-width: 720px; }
+.intro b { font-family: var(--hand); font-size: 20px; }
+.claim { border-top: 1px solid var(--rule); margin-top: 12px; padding-top: 12px; }
+.claim .actions { margin-top: 8px; }
+.news { padding: 8px 0; border-top: 1px solid var(--rule); line-height: 1.5; }
+.news:first-child { border-top: 0; padding-top: 0; }
+.news .num { display: inline-block; min-width: 6.5em; }
+.bill-one .actions, .bill .actions { margin-top: 10px; }
+.pts .muted.small { display: inline; font-size: 14px; font-weight: 500; }
+#ask-extra .field-block input { width: 100%; margin-top: 4px; }
+#ask-extra p { margin: 4px 0 0; }
+.card + .card { margin-top: 10px; }
+.form-row label.check { flex-direction: row; align-items: center; gap: 8px; margin: 0; min-height: 48px; font-size: 15px; color: var(--ink); }
+.member-row label:not(.check):not(.grow) { flex: 1 1 100%; }
+input[type=time] { border: 1px solid var(--rule-strong); background: #fff; border-radius: 10px; padding: 0 12px; min-height: 48px; font-size: 16px; }

@@ -40,7 +40,7 @@ What the installer does:
 
 Two ways that don't need changes to your router:
 
-- **Tailscale**, with the Tailscale app on every phone. Run `sudo tailscale serve --bg 8787`, then open `https://<machine>.<your tailnet>.ts.net`. This gives you https as well.
+- **Tailscale**, with the Tailscale app on every phone. Run `sudo tailscale serve --bg 8787`, then open `https://<machine>.<your tailnet>.ts.net`. This gives you https as well, which phone notifications need.
 - **Cloudflare Tunnel**, with nothing to install on phones, but you need your own domain. Follow Cloudflare's guide to point it at `http://localhost:8787`, and set `TRUST_PROXY=1` in `/etc/roommate-rent.env`.
 
 ## Run it by hand

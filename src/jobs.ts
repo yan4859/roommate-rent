@@ -12,9 +12,10 @@ import { Db, fail } from "./db.ts";
 import * as T from "./trade.ts";
 import type { Me } from "./auth.ts";
 import type { HouseRow } from "./books.ts";
-import { dayOf } from "./time.ts";
+import { addDays, dayOf } from "./time.ts";
+import { note as notify } from "./notice.ts";
 
-type Line = { job_id: number; payer_id: number; share: number; state: string; deadline: number | null;
+type Line = { job_id: number; payer_id: number; share: number; state: string; deadline: number | null; ask_over: number | null;
   final_points: number | null; how: string | null; settled_in: number | null };
 type Job = { job_id: number; doer_id: number; chore_type_id: number | null; title: string | null; day: string; points: number;
   withdrawn_at: number | null; created_at: number };
@@ -32,8 +33,10 @@ export function priceOn(h: HouseRow, revPrice: number | null | undefined, now: n
 export const adapting = (h: HouseRow) => (h as any).price_suggested == null;
 
 /** 適應期結束（第一期結算時）：用這段期間的報價算建議價，7 天後定下來 */
-export async function suggestStmts(db: Db, h: HouseRow, now: number) {
+export async function suggestStmts(db: Db, h: HouseRow, now: number, end: string) {
   if (!adapting(h)) return [];
+  // 適應期至少 14 天：月底才建家、隔天就換期的，等下一次結算（解散的話不等）
+  if (h.ledger_from && !(h.dissolve_on && h.dissolve_on <= end) && end < addDays(h.ledger_from, T.ADAPT_DAYS)) return [];
   const qs = await db.all<{ by_id: number; quote: number; points: number }>(
     `SELECT o.by_id, o.quote, o.points FROM job_offer o JOIN job j ON j.job_id = o.job_id
      WHERE j.house_id = ? AND o.quote IS NOT NULL AND j.withdrawn_at IS NULL`, h.house_id);
@@ -107,14 +110,26 @@ export async function createJob(db: Db, h: HouseRow, me: Me, b: JobIn, now: numb
      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING job_id`,
     h.house_id, me.member_id, off ? null : Number(b.chore_type_id), b.done_id ?? null, title, day, b.done_at,
     s.minutes, s.difficulty, s.reluctance, s.points, usual, note, now);
+  // 超過平常 1.5 倍的要他親自按同意，沉默不算。同一天同一件事對同一個人重複登記的加起來算（不然可以拆成好幾筆小的）
+  let limit: number | null = null, before = new Map<number, number>();
+  if (!off) {
+    const c = await db.first<{ p: number }>(`SELECT full_points AS p FROM chore_type WHERE chore_type_id = ?`, Number(b.chore_type_id));
+    limit = +((usual ?? c!.p) * T.ASK_OVER).toFixed(2);
+    before = new Map((await db.all<{ payer_id: number; pts: number }>(`SELECT l.payer_id, SUM(COALESCE(l.final_points, x.points)) AS pts FROM job_line l JOIN job x ON x.job_id = l.job_id
+      WHERE x.house_id = ? AND x.doer_id = ? AND x.chore_type_id = ? AND x.day = ? AND x.job_id <> ? AND x.withdrawn_at IS NULL AND l.state <> 'withdrawn' GROUP BY l.payer_id`,
+      h.house_id, me.member_id, Number(b.chore_type_id), day, job!.job_id)).map((r) => [r.payer_id, r.pts]));
+  }
+  const left = (id: number) => (limit == null ? null : Math.max(0, limit - (before.get(id) ?? 0)));
+  const ask = payers.filter((id) => off || s.points > left(id)!);
   const share = 1 / forIds.length;
   await db.batch([
-    db.prep(`INSERT INTO job_line (job_id, payer_id, share, deadline, wait_id) SELECT ?, value, ?, ?, value FROM json_each(?)`,
-      job!.job_id, share, off ? null : now + T.UNSEEN_WINDOW, JSON.stringify(payers)),
+    db.prep(`INSERT INTO job_line (job_id, payer_id, share, deadline, wait_id, ask_over) SELECT ?, json_extract(value, '$[0]'), ?, json_extract(value, '$[1]'), json_extract(value, '$[0]'), json_extract(value, '$[2]') FROM json_each(?)`,
+      job!.job_id, share, JSON.stringify(payers.map((id) => [id, ask.includes(id) ? null : now + T.UNSEEN_WINDOW, left(id)]))),
+    ...ask.map((id) => notify(db, h.house_id, "consent", now, { to: id, by: me.member_id, data: { job_id: job!.job_id } })),
     db.prep(`INSERT INTO job_offer (job_id, payer_id, by_id, side, minutes, difficulty, reluctance, points, quote, at)
       VALUES (?, NULL, ?, 'doer', ?, ?, ?, ?, ?, ?)`, job!.job_id, me.member_id, s.minutes, s.difficulty, s.reluctance, s.points, quote, now),
   ]);
-  return { job_id: job!.job_id, points: s.points, payers };
+  return { job_id: job!.job_id, points: s.points, payers, ask };
 }
 
 // ---------------------------------------------------------------- 回應
@@ -171,7 +186,8 @@ export async function respond(db: Db, h: HouseRow, me: Me, jobId: number, payerI
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, jobId, payerId, me.member_id, side, s.minutes, s.difficulty, s.reluctance, s.points, quote, now)];
     if (hit != null) stmts.push(decide(db, jobId, payerId, hit, "meet", now));
     else stmts.push(db.prep(`UPDATE job_line SET state = 'talk', deadline = ?, wait_id = ?, seen_at = NULL WHERE job_id = ? AND payer_id = ?`,
-      now + T.UNSEEN_WINDOW, side === "payer" ? j.doer_id : payerId, jobId, payerId));
+      // 輪到付錢的人，而且喊的分數超過平常：一樣要他按同意；清單外的（沒有「平常」可以比）也是
+      side === "doer" && (j.chore_type_id == null || (l.ask_over != null && s.points > l.ask_over)) ? null : now + T.UNSEEN_WINDOW, side === "payer" ? j.doer_id : payerId, jobId, payerId));
     await db.batch(stmts);
     return hit != null ? { state: "done", final_points: hit } : { state: "talk", points: s.points };
   }
@@ -227,6 +243,12 @@ export const seenStmts = (db: Db, h: HouseRow, mid: number, now: number) => [
   db.prep(`UPDATE job_line SET seen_at = ?, deadline = MIN(deadline, ?) WHERE wait_id = ? AND seen_at IS NULL AND state IN ('open', 'talk')
     AND job_id IN (SELECT job_id FROM job WHERE house_id = ?)`, now, now + T.TALK_WINDOW, mid, h.house_id),
 ];
+
+/** 解散、最後一次結算：一直沒按同意的不算；還在談的照最新喊的 */
+export const closeAll = (db: Db, h: HouseRow, now: number) => db.batch([
+  db.prep(`UPDATE job_line SET state = 'withdrawn', wait_id = NULL WHERE state IN ('open', 'talk') AND deadline IS NULL AND job_id IN (SELECT job_id FROM job WHERE house_id = ?)`, h.house_id),
+  db.prep(`UPDATE job_line SET deadline = ? WHERE state IN ('open', 'talk', 'vote') AND deadline IS NOT NULL AND job_id IN (SELECT job_id FROM job WHERE house_id = ?)`, now, h.house_id),
+]);
 
 /** 到期的：open／talk 照最新喊的成立，vote 照票數出結果。一次查、一次寫（D1 一次請求的查詢數有上限） */
 export async function due(db: Db, h: HouseRow, now: number) {
@@ -304,7 +326,7 @@ export async function overview(db: Db, h: HouseRow, meId: number | null, now: nu
        'usual_points', j.usual_points, 'note', j.note, 'withdrawn_at', j.withdrawn_at,
        'lines', (SELECT json_group_array(json_object('payer_id', l.payer_id, 'share', l.share, 'state', l.state, 'deadline', l.deadline,
           'final_points', l.final_points, 'how', l.how, 'settled_in', l.settled_in, 'money', l.money,
-          'wait_id', l.wait_id, 'seen_at', l.seen_at,
+          'wait_id', l.wait_id, 'seen_at', l.seen_at, 'ask_over', l.ask_over,
           'votes', (SELECT COUNT(*) FROM job_vote v WHERE v.job_id = l.job_id AND v.payer_id = l.payer_id),
           'my_vote', (SELECT v.side FROM job_vote v WHERE v.job_id = l.job_id AND v.payer_id = l.payer_id AND v.voter_id = ?)))
           FROM job_line l WHERE l.job_id = j.job_id),

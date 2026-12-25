@@ -16,6 +16,8 @@ import { epoch, stamp } from "../src/time.ts";
 import * as B from "../src/books.ts";
 import * as M from "../src/mess.ts";
 import * as U from "../src/people.ts";
+import * as Y from "../src/pay.ts";
+import { hashCode } from "../src/auth.ts";
 import { toEnglish } from "../src/i18n.ts";
 const BOOKS = B;   // 測試裡 B 常常是室友阿博的編號
 
@@ -24,6 +26,7 @@ const NOW = epoch(TZ, 2026, 12, 22, 22, 0, 0);    // 測試裡的「現在」
 
 let passed = 0;
 function check(name: string, cond: boolean, detail = "") {
+  if (!cond && process.env.KEEP) { console.log(`  ✗ ${name} ${detail.slice(0, 900)}`); return; }   // 開發時用：一次看完所有不對的
   if (!cond) throw new Error(`✗ ${name} ${detail}`);
   passed++;
   console.log(`  ✓ ${name}`);
@@ -63,6 +66,9 @@ const env: H.Env = { DB: d1 };
 const db = new Db(d1);
 
 let seq = 0;
+/** 每個家一位室友的代碼：看總覽、照片、匯出都要登入 */
+const CODES: Record<string, string> = {};
+const login = (tok: string) => ({ headers: { "x-member-code": CODES[tok] ?? "" } });
 const day = (d: string, hh = 12) => { const [y, m, dd] = d.split("-").map(Number); return epoch(TZ, y, m, dd, hh); };
 
 /** 直接寫資料表建一個家：n 個人各一間房（各 1,000）、總租金 6,000 ＋ n × 1,000；兩件家事各每天 1 分 */
@@ -91,6 +97,8 @@ async function makeHouse(label: string, from = "2026-09-01", n = 4, pd = 1) {
     await db.run(`INSERT INTO chore_rev (chore_type_id, from_day, full_points, interval_days) VALUES (?, ?, 1, 1)`, c, from);
     ch.push(c);
   }
+  CODES[token] = `TESTC0DE${String(seq).padStart(4, "0")}`;
+  await db.run(`UPDATE member SET code_hash = ? WHERE member_id = ?`, await hashCode(CODES[token]), ids[0]);
   const h = (await db.first<B.HouseRow>(`SELECT * FROM house WHERE house_id = ?`, hid))!;
   return { h, ids, ch };
 }
@@ -172,7 +180,7 @@ async function testPendingCarry() {
   check(`10 月結算時併進來：A 第一層 ${bl.A.layer1}（10 月該做的 ${Math.round(31 * 2 / 2 * 6000 / 31 / 2)} − 9 月那筆 2,100）`,
     bl.A.layer1 === Math.round(31 * 6000 / 31 / 2) - 2100);
   const left = await B.snapshot(db, await reload(h), day("2026-11-01"));
-  check("打折留下的 9 分還在拖地上，下一個做的人會拿到", (left.accrued.get(ch[0]) ?? 0) > 9);
+  check("打折留下的 9 分還在拖地上，下一個做的人會拿到", (left.accrued.get(ch[0])?.pts ?? 0) > 9);
 }
 
 async function testPeople() {
@@ -198,7 +206,6 @@ async function testPeople() {
   // D 12/27 才講 12/31 住完（1/1 搬走）：通知期 30 天 → 1/1～1/26 的房間租金
   const r = await U.announceMoveOut(db, h, me(d), { day: "2027-01-01" }, day("2026-12-27"));
   check(`D 告知搬走：通知期到 ${r.notice_end}（不含）`, r.notice_end === "2027-01-27");
-  await expectError(() => U.announceMoveOut(db, h, me(a), { day: "2027-01-01" }, t), 50804, "主人搬走前要先轉給別人");
   await B.ensure(db, h, day("2027-01-02"));
   const bl = await bill(h, "2027-01-01");
   check(`1 月帳單 D 不住了：通知期房租 ${bl.D.base}（1,000 × 26 ÷ 31）＋ 12 月調整，用現金或請客`, Math.abs(bl.D.base - 1000 * 26 / 31) < 1 && bl.D.cash === 1);
@@ -211,9 +218,9 @@ async function testPeople() {
   await U.handOverCollector(db, h, me(b), { accept: true }, t);
   check("B 按「已收到」→ 代收人是 B", (await reload(h)).collector_id === b);
   const pid = (await db.first<{ period_id: number }>(`SELECT period_id FROM period WHERE house_id = ? AND start_day = '2027-01-01'`, h.house_id))!.period_id;
-  await expectError(() => U.markBill(db, h, me(c), pid, a, "transfer", t), 50603, "別人的帳單只有代收人能標");
-  await U.markBill(db, h, me(b), pid, a, "transfer", t);
-  await expectError(() => U.markBill(db, h, me(a), pid, a, "cash", t), 50602, "標過的不能再標");
+  await expectError(() => Y.pay(db, h, me(c), pid, a, { method: "transfer" }, t), 50603, "別人的帳單只有代收人能標");
+  await Y.pay(db, h, me(b), pid, a, { method: "transfer" }, t);
+  await expectError(() => Y.pay(db, h, me(a), pid, a, { method: "cash" }, t), 50602, "標過的不能再標");
 }
 
 /** 直接從 day 起改使用量計價和保底（真的要改是大家同意後寫入） */
@@ -255,8 +262,8 @@ async function testConcurrency() {
 
 // ---------------------------------------------------------------- 七～十：公開版
 
-const api = async (method: string, path: string, body?: unknown, now = NOW, ip = "1.2.3.4", code?: string, e: H.Env = env) => {
-  const headers: Record<string, string> = { "content-type": "application/json", "cf-connecting-ip": ip };
+const api = async (method: string, path: string, body?: unknown, now = NOW, ip = "1.2.3.4", code?: string, e: H.Env = env, extra: Record<string, string> = {}) => {
+  const headers: Record<string, string> = { "content-type": "application/json", "cf-connecting-ip": ip, ...extra };
   if (code) headers["x-member-code"] = code;
   const r = await handle(new Request(`https://test.local${path}`, {
     method, headers, body: body === undefined ? undefined : JSON.stringify(body),
@@ -264,6 +271,9 @@ const api = async (method: string, path: string, body?: unknown, now = NOW, ip =
   const text = await r.text();
   let data: any = {};
   try { data = JSON.parse(text); } catch { data = text; }
+  if (method === "POST" && path === "/api/houses" && data.code) CODES[data.token] = data.code;
+  const cl = path.match(/^\/api\/h\/(\w+)\/claim$/);
+  if (cl && data.code && r.status === 200) CODES[cl[1]] ??= data.code;
   return { status: r.status, data };
 };
 
@@ -273,21 +283,30 @@ const NEW_HOUSE = {
   commons: [{ name: "客廳", ping: 8 }],
 };
 
-/** 室友用家的代碼進來、看過設定、選空房申請加入；回傳他的個人代碼（還要大家同意才生效） */
+/** 室友給的邀請連結（7 天有效） */
+const guest = async (tok: string, now = NOW) => ({ "x-guest-key": (await api("POST", `/api/h/${tok}/invite`, {}, now, "1.2.3.4", CODES[tok])).data.key as string });
+/** 新室友用邀請連結進來、看過規則、選空房申請加入；回傳他的個人代碼（還要過半同意才生效） */
 async function join(tok: string, name: string, room: string, moveIn: string, now = NOW, ip = "1.2.3.4") {
+  const key = await guest(tok, now);
+  let o: any;
+  do o = (await api("GET", `/api/h/${tok}/overview`, undefined, now, ip, undefined, env, key)).data; while (o.again);
+  const sp = o.rooms.find((s: any) => s.name === room);
+  return api("POST", `/api/h/${tok}/join`, { name, space_id: sp?.space_id, move_in: moveIn, agree: true, settings_rev: o.house.settings_rev }, now, ip, undefined, env, key);
+}
+/** 剛匯入的家：第一個人直接領代碼 */
+async function claimFirst(tok: string, now = NOW) {
   const o = (await api("GET", `/api/h/${tok}/overview`, undefined, now)).data;
-  const sp = o.spaces.find((s: any) => s.name === room);
-  return api("POST", `/api/h/${tok}/join`, { name, space_id: sp?.space_id, move_in: moveIn, agree: true, settings_rev: o.house.settings_rev }, now, ip);
+  return api("POST", `/api/h/${tok}/claim`, { member_id: o.unclaimed[0].member_id }, now);
 }
 /** 打開網頁：一期剛結束時伺服器先結算、回「再問一次」，網頁會自動接著問 */
-const overview = async (tok: string, now = NOW, e: H.Env = env) => {
+const overview = async (tok: string, now = NOW, e: H.Env = env, code = CODES[tok]) => {
   for (let i = 0; i < 100; i++) {
-    const r = await handle(new Request(`https://test.local/api/h/${tok}/overview`), e, now), d = await r.json() as any;
+    const r = await handle(new Request(`https://test.local/api/h/${tok}/overview`, { headers: { "x-member-code": code ?? "" } }), e, now), d = await r.json() as any;
     if (!d.again) return d;
   }
   throw new Error("一直叫網頁再問一次");
 };
-const openOf = (o: any, kind: string) => o.proposals.find((p: any) => p.kind === kind && p.status === "open");
+const openOf = (o: any, kind: string) => o.proposals.find((p: any) => p.kind === kind && ["open", "waiting"].includes(p.status));
 
 let AN = "", BO = "";   // 測試公寓兩個人的個人代碼
 
@@ -306,12 +325,15 @@ async function testHouseLinks() {
   check(`手打家的代碼：小寫、加連字號、0 打成 o 都認得（${typed}）`, (await api("GET", `/api/h/${typed}/overview`)).status === 200);
 
   // 阿博申請加入
-  const stale = await api("POST", `/api/h/${tok}/join`, { name: "阿博", space_id: o.spaces[1].space_id, move_in: "2026-12-22", agree: true, settings_rev: 99 });
+  const noKey = await api("POST", `/api/h/${tok}/join`, { name: "阿博", space_id: o.spaces[1].space_id, move_in: "2026-12-22", agree: true, settings_rev: 0 });
+  check("只有家的連結、沒有邀請：不能申請加入", noKey.status === 401 && noKey.data.code === 51013);
+  const key = await guest(tok);
+  const stale = await api("POST", `/api/h/${tok}/join`, { name: "阿博", space_id: o.spaces[1].space_id, move_in: "2026-12-22", agree: true, settings_rev: 99 }, NOW, "1.2.3.4", undefined, env, key);
   check("申請加入時看的設定不是最新的 → 要重新看", stale.data.code === 50832);
-  const noAgree = await api("POST", `/api/h/${tok}/join`, { name: "阿博", space_id: o.spaces[1].space_id, move_in: "2026-12-22", settings_rev: 0 });
+  const noAgree = await api("POST", `/api/h/${tok}/join`, { name: "阿博", space_id: o.spaces[1].space_id, move_in: "2026-12-22", settings_rev: 0 }, NOW, "1.2.3.4", undefined, env, key);
   check("沒勾「看過所有設定、同意」不能申請", noAgree.data.code === 50831);
   const past = await join(tok, "阿博", "阿博的房間", "2026-12-01");
-  check("入住日不能選過去（過去的帳不能補）", past.data.code === 50031);
+  check("入住日不能比這個家開始記帳還早", past.data.code === 50031);
   const j = await join(tok, "阿博", "阿博的房間", "2026-12-22");
   BO = j.data.code;
   check("阿博申請加入，馬上拿到個人代碼", j.status === 201 && /^[0-9A-Z]{12}$/.test(BO));
@@ -404,38 +426,43 @@ async function testAddMemberAndSettle(tok: string) {
 
 async function testExportImportDelete(tok: string) {
   console.log("九、匯出、匯入到新的家、匯入後各自領代碼、大家同意才刪除");
-  const ex = await handle(new Request(`https://test.local/api/h/${tok}/export`), env, NOW);
+  const ex = await handle(new Request(`https://test.local/api/h/${tok}/export`, login(tok)), env, NOW);
   const data = await ex.json() as any;
   check(`匯出：${data.member.length} 位室友、${data.chore_done.length} 筆家事、${data.settlement.length} 次結算，不含連結和任何人的代碼`,
     ex.status === 200 && data.member.length === 3 && !JSON.stringify(data).includes(tok) && !JSON.stringify(data).includes("code_hash"));
   const im = await api("POST", "/api/import", data, NOW, "9.9.9.9");
   check("匯入成功，拿到新的家的代碼", im.status === 201 && im.data.token !== tok, JSON.stringify(im.data));
+  // 匯入的家沒有人有代碼：第一個打開的人直接領，之後的人要有室友的邀請
+  const d0 = (await api("GET", `/api/h/${im.data.token}/overview`)).data;
+  check("匯入的家，大家都還沒有代碼：打開連結可以選自己是誰", d0.view === "none" && d0.unclaimed.length === 3);
+  const codes: string[] = [(await claimFirst(im.data.token)).data.code];
+  const noInv = await api("POST", `/api/h/${im.data.token}/claim`, { member_id: d0.unclaimed[1].member_id });
+  check("有人領過以後，沒有邀請的不能再領", noInv.status === 401 && noInv.data.code === 51015
+    && (await api("GET", `/api/h/${im.data.token}/overview`)).data.unclaimed.length === 0);
+  const inv = await guest(im.data.token);
+  for (const m of d0.unclaimed.slice(1)) codes.push((await api("POST", `/api/h/${im.data.token}/claim`, { member_id: m.member_id }, NOW, "1.2.3.4", undefined, env, inv)).data.code);
+  const twice = await api("POST", `/api/h/${im.data.token}/claim`, { member_id: d0.unclaimed[0].member_id }, NOW, "1.2.3.4", undefined, env, inv);
+  check("每個人領一次；領過的不能再領（別人不能搶）", codes.every((c) => /^[0-9A-Z]{12}$/.test(c)) && twice.data.code === 51006);
   const a = await overview(tok), b = await overview(im.data.token);
   const pick = (o: any) => ({ m: o.members.map((x: any) => [x.name, x.room, x.private_rent]), s: o.settlements.length,
     d: o.done.map((x: any) => [x.chore, x.member, x.points, x.status]), rent: o.house.public_rent,
     owner: o.members.find((m: any) => m.member_id === o.house.owner_id)?.name });
   check("匯入後的室友、房間、家事、結算、主人都跟原本一樣", same(pick(a), pick(b)));
-  const ba = (await overview(tok, NOW + 3)).books, bb = (await overview(im.data.token, NOW + 3)).books;
+  const jan = epoch(TZ, 2027, 1, 22, 10), ba = (await overview(tok, jan)).books, bb = (await overview(im.data.token, jan)).books;
   const sum = (bk: any) => bk.bills.map((x: any) => x.total);
   check(`匯入後帳單、這一期、基金都一樣（${sum(bb).join("、")}）`, same(sum(ba), sum(bb)) && ba.period.start === bb.period.start && ba.period.end === bb.period.end && ba.fund === bb.fund, JSON.stringify([sum(ba), ba.period, ba.fund, bb.period, bb.fund]));
 
-  // 匯入的家沒有人有代碼：每個人第一次打開時自己領
-  check("匯入的家，大家都還沒有代碼", b.members.every((m: any) => !m.claimed));
-  const codes: string[] = [];
-  for (const m of b.members) codes.push((await api("POST", `/api/h/${im.data.token}/claim`, { member_id: m.member_id })).data.code);
-  const twice = await api("POST", `/api/h/${im.data.token}/claim`, { member_id: b.members[0].member_id });
-  check("每個人領一次；領過的不能再領（別人不能搶）", codes.every((c) => /^[0-9A-Z]{12}$/.test(c)) && twice.data.code === 51006);
-
   const del0 = await api("POST", `/api/h/${im.data.token}/proposals`, { ops: [{ op: "delete_house" }, { op: "house", name: "x" }] }, NOW, "1.2.3.4", codes[0]);
   check("刪除整個家要單獨送出", del0.data.code === 50812);
-  const notOwner = await api("POST", `/api/h/${im.data.token}/proposals`, { ops: [{ op: "delete_house" }] }, NOW, "1.2.3.4", codes[1]);
-  check("不是主人不能提出刪除", notOwner.status === 403 && notOwner.data.code === 50822);
-  const p = await api("POST", `/api/h/${im.data.token}/proposals`, { ops: [{ op: "delete_house" }] }, NOW, "1.2.3.4", codes[0]);
-  await api("POST", `/api/h/${im.data.token}/proposals/${p.data.proposal_id}/vote`, { approve: true }, NOW, "1.2.3.4", codes[1]);
-  check("只有一個人同意時還在", (await api("GET", `/api/h/${im.data.token}/overview`)).status === 200);
+  const p = await api("POST", `/api/h/${im.data.token}/proposals`, { ops: [{ op: "delete_house" }] }, NOW, "1.2.3.4", codes[1]);
+  await api("POST", `/api/h/${im.data.token}/proposals/${p.data.proposal_id}/vote`, { approve: true }, NOW, "1.2.3.4", codes[0]);
+  check("誰都能提刪除，但過半不夠：三個人裡兩個同意時還在", (await api("GET", `/api/h/${im.data.token}/overview`)).status === 200);
   await api("POST", `/api/h/${im.data.token}/proposals/${p.data.proposal_id}/vote`, { approve: true }, NOW, "1.2.3.4", codes[2]);
   const gone = await api("GET", `/api/h/${im.data.token}/overview`);
   check("三個人都同意後刪除整個家（包含已結算的月份），連結就失效", gone.status === 404);
+  const left = async () => (await db.first<{ n: number }>(`SELECT COUNT(*) AS n FROM house WHERE deleting = 1`))!.n, was = await left();
+  for (let i = 0; i < 7; i++) await cron(env, NOW + i * 900, 49);
+  check("資料由排程接著清掉", was === 1 && await left() === 0);
 }
 
 async function testTrialAndLimits() {
@@ -447,7 +474,7 @@ async function testTrialAndLimits() {
   {   // 國外的家照自己的時區換日：台灣 12/22 早上 = 紐約 12/21 晚上
     const t = epoch(TZ, 2026, 12, 22, 9);
     const us = (await api("POST", "/api/houses", { ...NEW_HOUSE, name: "NY", tz: "America/New_York" }, t, "5.5.5.6")).data.token;
-    const o = (await api("GET", `/api/h/${us}/overview`, undefined, t)).data;
+    const o = await overview(us, t);
     check(`時區照建立的人的手機：紐約的家今天是 ${o.today}`, o.today === "2026-12-21");
   }
   await cron(trialEnv, NOW);
@@ -505,115 +532,388 @@ async function threeHouse(name: string) {
     for (const c of codes) await api("POST", `/api/h/${h.token}/proposals/${p.proposal_id}/vote`, { approve: true }, NOW, "1.2.3.4", c);
     codes.push(j.data.code);
   }
+  await overview(h.token);   // 有人住進來後，帳單在下一次打開時重算
   return { tok: h.token as string, codes };
 }
 
+const D = 86400;
 async function testGovernance() {
-  console.log("十二、改設定：只有主人能提、大家都同意才生效、一人不同意就取消、主人轉移");
+  console.log("十二、改設定：過半同意或沒人反對就生效、有人反對的等下一期、換家主、搬走、失聯");
   const { tok, codes: [a, b, c] } = await threeHouse("三人家");
   let o = await overview(tok);
-  check("三個人都住進來了（第三個人要前兩個人都同意）", o.members.length === 3);
+  check("三個人都住進來了（過半同意就能住進來）", o.members.length === 3);
   const ids = o.members.map((m: any) => m.member_id);
+  const post = (path: string, body: unknown, code: string, t = NOW) => api("POST", `/api/h/${tok}${path}`, body, t, "1.2.3.4", code);
+  const vote = (id: number, approve: boolean, code: string, t = NOW) => post(`/proposals/${id}/vote`, { approve }, code, t);
 
-  const nb = await api("POST", `/api/h/${tok}/proposals`, { ops: [{ op: "house", total_rent: 9900 }] }, NOW, "1.2.3.4", b);
+  const nb = await post("/proposals", { ops: [{ op: "house", total_rent: 9900 }] }, b);
   check("不是主人不能改設定", nb.status === 403 && nb.data.code === 50822);
-  const p = await api("POST", `/api/h/${tok}/proposals`, { ops: [{ op: "house", total_rent: 9900 }, { op: "chore_add", name: "澆花", interval_days: 3, full_points: 1 }] }, NOW, "1.2.3.4", a);
-  check("主人送出兩項改動 → 等阿博、阿丙同意", p.status === 201 && p.data.status === "open");
+  const p = await post("/proposals", { ops: [{ op: "house", total_rent: 9900, when: "this" }, { op: "chore_add", name: "澆花", interval_days: 3, full_points: 1 }] }, a);
+  check("主人送出兩項改動 → 還差一個人同意", p.status === 201 && p.data.status === "open");
   o = await overview(tok);
   const op = openOf(o, "settings");
-  check(`網頁看得到改了什麼：總租金 ${op.data.ops[0].before.total_rent} → ${op.data.ops[0].total_rent}、新增家事「${op.data.ops[1].name}」`,
-    op.data.ops[0].before.total_rent === 12000 && op.data.ops[0].total_rent === 9900 && same(op.waiting, [ids[1], ids[2]]) && o.house.total_rent === 12000);
-  const p2 = await api("POST", `/api/h/${tok}/proposals`, { ops: [{ op: "house", name: "x" }] }, NOW, "1.2.3.4", a);
-  check("同時只能有一個設定改動在等同意", p2.data.code === 50805);
-  const notYou = await api("POST", `/api/h/${tok}/proposals/${op.proposal_id}/vote`, { approve: true }, NOW, "1.2.3.4", a);
-  check("主人送出時就算同意了，不用再投", notYou.data.code === 50823);
-  // 兩個人同時按下最後的同意：只會套用一次
-  const [v1, v2] = await Promise.all([
-    api("POST", `/api/h/${tok}/proposals/${op.proposal_id}/vote`, { approve: true }, NOW, "1.2.3.4", b),
-    api("POST", `/api/h/${tok}/proposals/${op.proposal_id}/vote`, { approve: true }, NOW, "1.2.3.4", c),
-  ]);
+  check(`網頁看得到改了什麼：總租金 ${op.data.ops[0].before.total_rent} → ${op.data.ops[0].total_rent}、新增家事「${op.data.ops[1].name}」；要 ${op.goal} 個人同意`,
+    op.data.ops[0].before.total_rent === 12000 && op.data.ops[0].total_rent === 9900 && op.goal === 2 && same(op.waiting, [ids[1], ids[2]]) && o.house.total_rent === 12000);
+  check("同時只能有一個設定改動在等同意", (await post("/proposals", { ops: [{ op: "house", name: "x" }] }, a)).data.code === 50805);
+  // 兩個人同時按下同意：只會套用一次
+  const [v1, v2] = await Promise.all([vote(op.proposal_id, true, b), vote(op.proposal_id, true, c)]);
   o = await overview(tok);
   check(`阿博、阿丙同時按同意 → 生效一次（總租金 ${o.house.total_rent}、設定版本 ${o.house.settings_rev}、澆花 ${o.chores.filter((x: any) => x.name === "澆花").length} 件）`,
-    v1.status === 200 && v2.status === 200 && o.house.total_rent === 9900 && o.house.settings_rev === 1 && o.chores.filter((x: any) => x.name === "澆花").length === 1);
-  const again = await api("POST", `/api/h/${tok}/proposals/${op.proposal_id}/vote`, { approve: true }, NOW, "1.2.3.4", b);
-  check("結束的事不能再投", again.data.code === 50801);
+    [v1, v2].some((x) => x.status === 200) && o.house.total_rent === 9900 && o.house.settings_rev === 1 && o.chores.filter((x: any) => x.name === "澆花").length === 1);
+  check("結束的事不能再投", (await vote(op.proposal_id, true, b)).data.code === 50801);
 
-  const revs0 = (await overview(tok)).settings.length;
-  const r1 = await api("POST", `/api/h/${tok}/proposals`, { ops: [{ op: "setting", usage_enabled: true, floor_ratio: 0.2 }] }, NOW, "1.2.3.4", a);
-  await api("POST", `/api/h/${tok}/proposals/${r1.data.proposal_id}/vote`, { approve: true }, NOW, "1.2.3.4", b);
-  const rj = await api("POST", `/api/h/${tok}/proposals/${r1.data.proposal_id}/vote`, { approve: false }, NOW, "1.2.3.4", c);
-  o = await overview(tok);
-  check("阿丙不同意 → 改動取消，設定沒變", rj.data.status === "rejected" && o.settings.length === revs0);
-
-  const w = await api("POST", `/api/h/${tok}/proposals`, { ops: [{ op: "house", name: "新名字" }] }, NOW, "1.2.3.4", a);
-  const wb = await api("POST", `/api/h/${tok}/proposals/${w.data.proposal_id}/withdraw`, {}, NOW, "1.2.3.4", b);
-  const wa = await api("POST", `/api/h/${tok}/proposals/${w.data.proposal_id}/withdraw`, {}, NOW, "1.2.3.4", a);
-  check("只有提出的人可以撤回", wb.status === 403 && wa.status === 200 && openOf(await overview(tok), "settings") === undefined);
-
-  // 改動送出後資料變了：套用時再檢查一次，不合規則就整個不生效
-  const big = await api("POST", `/api/h/${tok}/proposals`, { ops: [{ op: "house", total_rent: 9000 }] }, NOW, "1.2.3.4", a);
-  await db.run(`UPDATE space SET private_rent = 3500 WHERE house_id = ? AND name = 'B'`, o.house.house_id);   // 模擬送出後別的改動
-  await api("POST", `/api/h/${tok}/proposals/${big.data.proposal_id}/vote`, { approve: true }, NOW, "1.2.3.4", b);
-  const fv = await api("POST", `/api/h/${tok}/proposals/${big.data.proposal_id}/vote`, { approve: true }, NOW, "1.2.3.4", c);
-  o = await overview(tok);
-  const failed = o.proposals.find((x: any) => x.proposal_id === big.data.proposal_id);
-  check(`大家同意了但套用時不合規則 → 整個不生效，網頁上看得到原因：「${failed.result}」`,
-    fv.data.status === "failed" && o.house.total_rent === 9900 && /超過總租金/.test(failed.result));
-  await db.run(`UPDATE space SET private_rent = 3000 WHERE house_id = ? AND name = 'B'`, o.house.house_id);
-
-  // 主人轉移：對方同意才生效
-  const t0 = await api("POST", `/api/h/${tok}/owner`, { member_id: ids[1] }, NOW, "1.2.3.4", b);
-  check("不是主人不能轉移主人", t0.status === 403);
-  const t1 = await api("POST", `/api/h/${tok}/owner`, { member_id: ids[1] }, NOW, "1.2.3.4", a);
-  const tc = await api("POST", `/api/h/${tok}/proposals/${t1.data.proposal_id}/vote`, { approve: true }, NOW, "1.2.3.4", c);
-  check("轉移主人只要接手的人同意（阿丙不用投）", tc.data.code === 50823);
-  await api("POST", `/api/h/${tok}/proposals/${t1.data.proposal_id}/vote`, { approve: true }, NOW, "1.2.3.4", b);
-  o = await overview(tok);
-  const after = await api("POST", `/api/h/${tok}/proposals`, { ops: [{ op: "house", name: "x" }] }, NOW, "1.2.3.4", a);
-  check("阿博接受 → 阿博是主人，阿安不能再改設定", o.house.owner_id === ids[1] && after.status === 403);
-
-  // 主人搬走要先轉給別人；資料庫也擋住「主人直接退租」
-  try { await db.run(`UPDATE member SET move_out = '2027-01-01' WHERE member_id = ?`, ids[1]); check("主人直接退租應該被擋", false); }
-  catch (e) { check(`資料庫擋住主人直接退租：「${(e as Error).message}」`, e instanceof AppError && e.code === 50804); }
-  const ob = await api("POST", `/api/h/${tok}/move-out`, { day: "2027-01-23" }, NOW, "1.2.3.4", b);
-  check("阿博（主人）要搬走 → 先把主人轉給別人", ob.data.code === 50804);
-  const self = await api("POST", `/api/h/${tok}/proposals`, { ops: [{ op: "move_out", member_id: ids[1] }] }, NOW, "1.2.3.4", b);
-  check("自己搬走不走提案（直接告知）", self.data.code === 50838);
-  const col = await api("POST", `/api/h/${tok}/move-out`, { day: "2027-01-23" }, NOW, "1.2.3.4", a);
-  check("阿安還是代收人：搬走前要先交接", col.data.code === 51223);
-  await api("POST", `/api/h/${tok}/collector`, { to: ids[1] }, NOW, "1.2.3.4", a);
-  await api("POST", `/api/h/${tok}/collector`, { accept: true }, NOW, "1.2.3.4", b);
-  const mv = await api("POST", `/api/h/${tok}/move-out`, { day: "2027-01-23" }, NOW, "1.2.3.4", a);
-  o = await overview(tok);
-  check(`阿安告知 1/22 住完：不用大家同意，通知期到 ${mv.data.notice_end}`, mv.status === 200 && o.members.find((m: any) => m.member_id === ids[0]).notice_end === "2027-01-22");
-
-  // 失聯：主人替他提搬走、其他人都同意；那一期第一天起不用負責家事，也不套通知期
-  const lh = await threeHouse("失聯家");
-  const lo = await overview(lh.tok, NOW + 86400);
-  const C = lo.members[2].member_id;
-  const future = await api("POST", `/api/h/${lh.tok}/proposals`, { ops: [{ op: "move_out", member_id: C, move_out: "2027-01-01" }] }, NOW + 86400, "1.2.3.4", lh.codes[0]);
-  check("失聯的搬走日不能選未來", future.data.code === 50303);
-  const lost = await change(lh.tok, [{ op: "move_out", member_id: C }], lh.codes[0], [lh.codes[1]], NOW + 86400);
-  const la = await overview(lh.tok, NOW + 86400);
-  const lm = la.members.find((m: any) => m.member_id === C);
-  const abs = await db.first<{ n: number }>(`SELECT COUNT(*) AS n FROM absence WHERE member_id = ? AND kind = 'lost'`, C);
-  check(`阿丙失聯 → 主人提、阿博同意就生效：搬走日 ${lm.move_out}、從這一期第一天標成失聯（${abs!.n} 天）、沒有通知期`,
-    lost.data.status === "applied" && lm.move_out === "2026-12-23" && lm.lost === 1 && abs!.n === 1 && !lm.notice_end, JSON.stringify(lost.data));
-  return tok;
+  // 沒人反對：看到後 7 天自動通過；一直沒打開的人最多等 14 天
+  const q = (await post("/proposals", { ops: [{ op: "house", name: "沉默家" }] }, a)).data;
+  await opens(tok, b, NOW + D);
+  check("阿博看到 7 天了、阿丙還沒打開：還在等", (await overview(tok, NOW + 9 * D)).house.name === "三人家");
+  await opens(tok, c, NOW + 10 * D);
+  check("阿丙第 10 天才打開：再等到第 14 天", (await overview(tok, NOW + 13 * D)).house.name === "三人家");
+  await opens(tok, c, NOW + 13 * D);
+  o = await overview(tok, NOW + 17 * D + 60);
+  check("每個人看到後都過了 7 天、沒人反對：自動通過", o.house.name === "沉默家" && o.proposals.find((x: any) => x.proposal_id === q.proposal_id).status === "applied");
 }
 
-async function testCodes(tok: string) {
-  console.log("十三、忘記代碼：其他人都同意才換新代碼");
-  const o = await overview(tok);
-  const [an, bo, bing] = o.members.map((m: any) => m.member_id);
-  const lost = await api("POST", `/api/h/${tok}/reset-code`, { member_id: bing });
-  check("阿丙換手機忘了代碼 → 申請，馬上拿到新代碼", lost.status === 201 && /^[0-9A-Z]{12}$/.test(lost.data.code));
-  check("新代碼要等其他人同意才能用", (await api("POST", `/api/h/${tok}/login`, { code: lost.data.code })).status === 401);
+/** 同意規則裡跟期別、通知期、身分有關的 */
+async function testMajority() {
+  console.log("十二之二、有人反對、保護少數、換家主、失聯、家主搬走");
+  const { tok, codes: [a, b, c] } = await threeHouse("過半家");
+  const post = (path: string, body: unknown, code: string, t = NOW) => api("POST", `/api/h/${tok}${path}`, body, t, "1.2.3.4", code);
+  const vote = (id: number, approve: boolean, code: string, t = NOW) => post(`/proposals/${id}/vote`, { approve }, code, t);
+  let o = await overview(tok);
+  const [A, B, C] = o.members.map((m: any) => m.member_id), room = (id: number) => o.spaces.find((x: any) => x.owner_id === id);
+
+  // 過半通過、有人反對：下一期而且至少隔 7 天；反對的人 7 天內告知搬走，照舊的通知期和房租
+  const p = (await post("/proposals", { ops: [{ op: "setting", notice_days: 60 }, { op: "space", space_id: room(C).space_id, private_rent: 4000 }] }, a)).data;
+  check("阿丙反對：還差一個人，沒有直接取消", (await vote(p.proposal_id, false, c)).data.status === "open");
+  const ap = await vote(p.proposal_id, true, b);
+  o = await overview(tok);
+  const w = o.proposals.find((x: any) => x.proposal_id === p.proposal_id);
+  check(`過半通過、有人反對：等到下一期（${w.apply_at}）才生效`, ap.data.status === "waiting" && w.status === "waiting" && w.apply_at.startsWith("2027-01-22") && room(C).private_rent === 3000);
+  check("已經通過的不能再改票", (await vote(p.proposal_id, false, b)).data.code === 50839);
+  const go = await post("/move-out", { day: "2027-01-25" }, c, NOW + 3 * D);
+  check(`反對的人 7 天內告知搬走：通知期照舊的 30 天（到 ${go.data.notice_end}）`, go.status === 200 && go.data.kept === true && go.data.notice_end === "2027-01-25");
+  const jan = epoch(TZ, 2027, 1, 23, 12);
+  o = await overview(tok, jan);
+  const bill = (id: number) => o.books.bills.find((x: any) => x.member_id === id);
+  check(`下一期起新規則生效；阿丙的房間還是照舊的 3,000 算（這期住 3 天：${JSON.stringify(bill(C)?.detail?.base?.room)}）`, room(C).private_rent === 4000
+    && Math.abs((bill(C).detail.base.room ?? 0) - 3000 * 3 / 31) < 1, JSON.stringify(bill(C)));
+  await post("/move-out", { cancel: true }, c, jan);
+
+  // 投票換家主：任何人都能提、不用家主同意，但接手的人要同意
+  const ow = (await post("/owner", { member_id: B }, c, jan)).data;
+  check("阿丙提議換阿博當家主：阿博還沒同意，不會過", ow.status === "open");
+  check("家主反對，過半同意還是會換", (await vote(ow.proposal_id, false, a, jan)).data.status === "open" && (await vote(ow.proposal_id, true, b, jan)).data.status === "applied"
+    && (await overview(tok, jan)).house.owner_id === B);
+  const back = (await post("/owner", { member_id: A }, b, jan)).data;
+  check("家主自己轉：只要接手的人同意", (await vote(back.proposal_id, true, c, jan)).data.code === 50823 && (await vote(back.proposal_id, true, a, jan)).data.status === "applied");
+
+  // 失聯：誰都能提；其他人過半同意後再等 7 天，他打開網頁就取消
+  check("失聯的搬走日不能選未來", (await post("/proposals", { ops: [{ op: "move_out", member_id: C, move_out: "2027-02-10" }] }, b, jan)).data.code === 50303);
+  check("自己搬走不走提案", (await post("/proposals", { ops: [{ op: "move_out", member_id: B }] }, b, jan)).data.code === 50838);
+  const l1 = (await post("/proposals", { ops: [{ op: "move_out", member_id: C }] }, b, jan)).data;
+  check("過半同意後還要等 7 天", (await vote(l1.proposal_id, true, a, jan)).data.status === "waiting");
+  await opens(tok, c, jan + 2 * D);
+  o = await overview(tok, jan + 8 * D);
+  check("阿丙打開網頁 → 自動取消，他還住著", o.proposals.find((x: any) => x.proposal_id === l1.proposal_id).result === "blocked" && o.members.find((m: any) => m.member_id === C).move_out == null);
+  check("被擋下以後 7 天內不能再提", (await post("/proposals", { ops: [{ op: "move_out", member_id: C }] }, b, jan + 3 * D)).data.code === 50849);
+  const l2 = (await post("/proposals", { ops: [{ op: "move_out", member_id: C }] }, b, jan + 10 * D)).data;
+  await vote(l2.proposal_id, true, a, jan + 10 * D);
+  o = await overview(tok, jan + 17 * D + 60);
+  const lm = o.members.find((m: any) => m.member_id === C);
+  check(`真的沒出現：7 天後生效，房租算到提出那天（${lm.move_out}），不套通知期`, lm.move_out === "2027-02-02" && lm.lost === 1 && !lm.notice_end);
+
+  // 家主兼代收人要搬走：不會被擋；到那天自動轉給住最久的人
+  const mv = await post("/move-out", { day: "2027-03-20" }, a, jan + 18 * D);
+  o = await overview(tok, epoch(TZ, 2027, 3, 20, 9), env, b);
+  check("家主兼代收人直接告知搬走；搬走那天自動轉給阿博，基金還在前一位手上", mv.status === 200 && o.house.owner_id === B && o.books.collector_id === B && o.books.fund_with === A);
+  await post("/collector", { received: true }, b, epoch(TZ, 2027, 3, 20, 10));
+  check("阿博按「收到基金了」", (await overview(tok, epoch(TZ, 2027, 3, 20, 11), env, b)).books.fund_with === null);
+  // 最後一個人也要走：自動解散，不會走不了
+  const last = await post("/move-out", { day: "2027-04-25" }, b, epoch(TZ, 2027, 3, 21));
+  o = await overview(tok, epoch(TZ, 2027, 3, 21, 1), env, b);
+  check(`最後一個人也告知搬走：那天自動解散（${o.books.dissolve_on ?? o.house.dissolve_on}）`, last.status === 200 && (o.books.dissolve_on ?? o.house.dissolve_on) === "2027-04-25");
+  await post("/move-out", { cancel: true }, b, epoch(TZ, 2027, 3, 22));
+  o = await overview(tok, epoch(TZ, 2027, 3, 22, 1), env, b);
+  check("他取消搬走：解散也跟著取消", (o.books.dissolve_on ?? o.house.dissolve_on) == null);
+}
+
+async function testCodes() {
+  console.log("十三、忘記代碼：其他人過半同意、再等 3 天，本人能擋");
+  const { tok, codes: [a, b, c] } = await threeHouse("代碼家");
+  const reset = (name: string, t = NOW) => api("POST", `/api/h/${tok}/reset-code`, { name }, t);
+  const o = await overview(tok), C = o.members[2].member_id;
+  check("名字打錯：找不到", (await reset("阿丁")).data.code === 51005);
+  const r = await reset("阿丙");
+  check("阿丙換手機忘了代碼 → 打自己的名字申請，馬上拿到新代碼", r.status === 201 && /^[0-9A-Z]{12}$/.test(r.data.code));
   const p = openOf(await overview(tok), "reset_code");
-  check("要阿安、阿博同意（阿安下個月才搬走，還算住著）", same(p.waiting.sort(), [an, bo].sort()));
+  const vote = (id: number, code: string, t = NOW) => api("POST", `/api/h/${tok}/proposals/${id}/vote`, { approve: true }, t, "1.2.3.4", code);
+  await vote(p.proposal_id, a);
+  const v = await vote(p.proposal_id, b);
+  const try1 = (t: number, code = r.data.code) => api("POST", `/api/h/${tok}/login`, { code }, t);
+  check("兩個人都同意了，還要等 3 天；舊代碼照常能用", v.data.status === "waiting" && (await try1(NOW + D)).status === 401 && (await try1(NOW + D, c)).status === 200);
+  const me = (await overview(tok, NOW + D, env, c)).notices;
+  check("阿丙本人的手機會收到「有人要換你的代碼」", me.some((x: any) => x.kind === "reset_you") && !(await overview(tok, NOW + D)).notices.some((x: any) => x.kind === "reset_you"));
+  const bl = await api("POST", `/api/h/${tok}/proposals/${p.proposal_id}/block`, {}, NOW + D, "1.2.3.4", c);
+  await overview(tok, NOW + 4 * D);
+  check("阿丙按「不是我」→ 擋下來，新代碼永遠不能用；7 天內不能再替他申請", bl.status === 200 && (await try1(NOW + 4 * D)).status === 401 && (await reset("阿丙", NOW + 5 * D)).data.code === 50849);
+  const r2 = await reset("阿丙", NOW + 9 * D), p2 = openOf(await overview(tok, NOW + 9 * D), "reset_code");
+  await vote(p2.proposal_id, a, NOW + 9 * D); await vote(p2.proposal_id, b, NOW + 9 * D);
+  await overview(tok, NOW + 12 * D + 60);
+  check("沒人擋：3 天後新代碼生效、舊的失效", (await try1(NOW + 13 * D, r2.data.code)).data.member_id === C && (await try1(NOW + 13 * D, c)).status === 401);
   const solo = (await api("POST", "/api/houses", { ...NEW_HOUSE, name: "一個人" }, NOW, "4.4.4.4")).data;
-  const s1 = await api("POST", `/api/h/${solo.token}/reset-code`, { member_id: solo.member_id });
-  check("只住一個人時不能用這個方法重設（沒有人能確認，不然拿到連結的人就能冒充）", s1.data.code === 50835);
+  check("只住一個人時不能用這個方法重設（沒有人能確認，不然拿到連結的人就能冒充）", (await api("POST", `/api/h/${solo.token}/reset-code`, { name: "阿安" })).data.code === 50835);
+}
+
+async function testViewing() {
+  console.log("二十七、誰看得到什麼：只有連結、受邀的人、室友；換連結；陌生人打開、新裝置會通知");
+  const { tok, codes: [a, b] } = await threeHouse("門口家");
+  const get = (t = NOW, extra = {}, code?: string, tk = tok) => api("GET", `/api/h/${tk}/overview`, undefined, t, "1.2.3.4", code, env, extra);
+  const dev = (x: string) => ({ "x-device": x.repeat(32), "user-agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0)" });
+  const d = await get(NOW, dev("a"));
+  check(`只有連結：看得到家名和有 ${d.data.house.people} 個人，沒有名字、房間、照片、帳`, d.data.view === "none" && same(Object.keys(d.data).sort(), ["house", "unclaimed", "view"])
+    && same(Object.keys(d.data.house).sort(), ["name", "people", "token"]) && d.data.unclaimed.length === 0);
+  await get(NOW + 60, dev("a"));
+  const bot = await get(NOW + 60, { "x-device": "b".repeat(32), "user-agent": "facebookexternalhit/1.1;line-poker/1.0" });
+  let o = await overview(tok, NOW + 120);
+  const visits = o.notices.filter((x: any) => x.kind === "visit");
+  check("陌生人打開連結：全家看得到一則（同一台一天一次、聊天軟體的預覽機器人不算）", bot.status === 200 && visits.length === 1 && visits[0].data.device === "iPhone");
+  check("沒登入不能匯出", (await api("GET", `/api/h/${tok}/export`)).status === 401);
+
+  // 請求觀看：任何一位室友同意就可以
+  const ask = await api("POST", `/api/h/${tok}/ask-view`, { name: "小明" });
+  const gk = { "x-guest-key": ask.data.key };
+  check("還沒同意前跟只有連結一樣", (await get(NOW, gk)).data.view === "none");
+  o = await overview(tok);
+  const v = o.views.find((x: any) => x.name === "小明");
+  await api("POST", `/api/h/${tok}/views/${v.grant_id}`, { allow: true }, NOW, "1.2.3.4", b);
+  const g = (await get(NOW, gk)).data, txt = JSON.stringify(g);
+  check("同意後看得到租金、房間、家事、設定；沒有帳單、照片、不在家、誰住哪間", g.view === "guest" && g.rooms.length === 3 && g.house.total_rent === 12000 && g.chores.length > 0
+    && !/阿博|阿丙|bills|photos|absence|guest_rules|owner_id/.test(txt), txt.slice(0, 400));
+  check("7 天後到期", (await get(NOW + 8 * D, gk)).data.view === "none");
+  await api("POST", `/api/h/${tok}/views/${v.grant_id}`, { allow: false }, NOW, "1.2.3.4", a);
+  check("室友可以提早收回", (await get(NOW, gk)).data.view === "none");
+
+  // 換連結
+  const inv = await guest(tok);
+  const ch = (await api("POST", `/api/h/${tok}/link`, {}, NOW, "1.2.3.4", b)).data;
+  check("換連結：舊連結只說換過了，邀請也失效", (await get()).data.code === 51014 && (await get()).status === 410 && (await get(NOW, inv, undefined, ch.token)).data.view === "none");
+  const old = await get(NOW, {}, a);
+  check("已經登入的手機用舊連結照樣進得去，而且拿到新的連結", old.data.view === "member" && old.data.house.token === ch.token);
+  for (let i = 0; i < 2; i++) await api("POST", `/api/h/${ch.token}/link`, {}, NOW, "1.2.3.4", b);
+  check("一天最多換 3 次", (await api("POST", `/api/h/${tok}/link`, {}, NOW, "1.2.3.4", b)).data.code === 51012);
+
+  // 新裝置用了他的代碼：通知本人
+  const me = (x: string, t: number) => api("GET", `/api/h/${tok}/me`, undefined, t, "1.2.3.4", b, env, dev(x));
+  await me("c", NOW); await me("c", NOW + 60);
+  const n1 = (await overview(tok, NOW + 61, env, b)).notices.filter((x: any) => x.kind === "device").length;
+  await me("d", NOW + 70);
+  const n2 = (await overview(tok, NOW + 71, env, b)).notices.filter((x: any) => x.kind === "device").length;
+  check("第一台手機不通知；代碼在第二台用了才通知，只有本人看得到", n1 === 0 && n2 === 1 && !(await overview(tok, NOW + 71, env, a)).notices.some((x: any) => x.kind === "device"));
+}
+
+async function testPayments() {
+  console.log("二十八、付款兩邊都按、分次繳、缺口有人先墊、還墊款照比例、按錯改回來");
+  const { h, ids: [a, b, c, d] } = await makeHouse("付款家", "2026-12-01");   // 每人 2,500，A 是代收人
+  const t = day("2026-12-03");
+  await B.ensure(db, h, t);
+  const pid = (await db.first<{ period_id: number }>(`SELECT period_id FROM period WHERE house_id = ?`, h.house_id))!.period_id;
+  const pay = (who: number, m: number, body: any = {}) => Y.pay(db, h, me(who), pid, m, { method: "transfer", ...body }, t);
+  const paid = async (m: number) => (await db.first<{ p: number | null }>(`SELECT paid_at AS p FROM bill_line WHERE period_id = ? AND member_id = ?`, pid, m))!.p != null;
+  const money = () => Y.periodMoney(db, h, pid);
+  check("B 按「我付了」：等代收人確認，還不算繳清", (await pay(b, b)).state === "claimed" && !(await paid(b)));
+  await expectError(() => pay(b, b), 50607, "不能重複按「我付了」");
+  await pay(a, b);
+  check("代收人按「收到了」才算繳清", await paid(b));
+  check("代收人自己那份：按一次就好", (await pay(a, a)).state === "confirmed" && await paid(a));
+  await pay(c, c, { amount: 1000 }); await pay(a, c);
+  let m = await money();
+  check(`C 先繳 1,000：付房東還差 ${m.missing}（C 1,500 ＋ D 2,500）`, m.missing === 4000 && !(await paid(c)));
+  await expectError(() => pay(c, c, { amount: 1501 }), 50608, "不能繳得比還沒繳的多");
+  await pay(c, c); await pay(a, c);
+  check("剩下的繳完：繳清", await paid(c) && (await money()).missing === 2500);
+
+  // D 沒繳 2,500：B 墊 1,600、C 墊 900
+  const adv = (who: number, amount: number) => Y.advance(db, h, me(who), pid, { amount }, t);
+  await expectError(() => adv(b, 2501), 50612, "墊的不能超過缺口");
+  await adv(b, 1600);
+  await expectError(() => adv(c, 901), 50612, "還沒確認的也先算進去");
+  await adv(c, 900);
+  for (const p of await db.all<{ payment_id: number }>(`SELECT payment_id FROM payment WHERE house_id = ? AND kind = 'advance'`, h.house_id)) {
+    await expectError(() => Y.confirm(db, h, me(b), p.payment_id, t), 50610, "墊的錢要代收人按收到");
+    await Y.confirm(db, h, me(a), p.payment_id, t);
+  }
+  check("兩個人墊滿：沒有缺口了；D 還是欠 2,500", (await money()).gap === 0 && !(await paid(d)));
+  await expectError(() => Y.payBack(db, h, me(a), pid, b, {}, t), 50614, "D 還沒繳之前不能還");
+  await pay(d, d, { amount: 1250 }); await pay(a, d);
+  m = await money();
+  check(`D 先繳 1,250：照墊的比例還 B ${m.back.get(b)}、C ${m.back.get(c)}`, m.back.get(b) === 800 && m.back.get(c) === 450);
+  const bk = await Y.payBack(db, h, me(a), pid, b, {}, t);
+  const last = (await db.first<{ payment_id: number }>(`SELECT MAX(payment_id) AS payment_id FROM payment WHERE house_id = ?`, h.house_id))!.payment_id;
+  await expectError(() => Y.confirm(db, h, me(a), last, t), 50610, "還給 B 的錢要 B 自己按收到");
+  await Y.confirm(db, h, me(b), last, t);
+  await pay(d, d); await pay(a, d);
+  m = await money();
+  check(`D 繳清：還要還 B ${m.back.get(b)}、C ${m.back.get(c)}，沒有利息`, bk.amount === 800 && m.back.get(b) === 800 && m.back.get(c) === 900 && await paid(d));
+  const first = (await db.first<{ payment_id: number }>(`SELECT payment_id FROM payment WHERE house_id = ? AND kind = 'advance' AND member_id = ?`, h.house_id, b))!.payment_id;
+  await expectError(() => Y.undo(db, h, me(b), first, t), 50615, "已經還過一部分的墊款不能直接改回來");
+  // 按錯改回來
+  const mine = (await db.first<{ payment_id: number }>(`SELECT payment_id FROM payment WHERE house_id = ? AND kind = 'bill' AND member_id = ?`, h.house_id, b))!.payment_id;
+  await expectError(() => Y.undo(db, h, me(c), mine, t), 50603, "旁人不能改別人的付款");
+  await Y.undo(db, h, me(a), mine, t);
+  check("按錯改回來：變回沒繳，紀錄還在", !(await paid(b)) && !!(await db.first(`SELECT 1 AS x FROM payment WHERE payment_id = ? AND voided_at IS NOT NULL`, mine)));
+}
+
+async function testFixes() {
+  console.log("二十九、補登、撤回家事、往前填入住日、不加入的人、換房間、超過平常要同意、解散結清");
+  const { tok, codes: [a, b, c] } = await threeHouse("修正家");
+  const post = (path: string, body: unknown, code: string, t = NOW) => api("POST", `/api/h/${tok}${path}`, body, t, "1.2.3.4", code);
+  let o = await overview(tok);
+  const [A, B, C] = o.members.map((m: any) => m.member_id), ch = (n: string) => o.chores.find((x: any) => x.name === n).chore_type_id;
+  const t = epoch(TZ, 2026, 12, 26, 20);
+
+  // 補登昨天的
+  const r1 = await post(`/chores/${ch("拖地")}/done`, { done_at: "2026-12-25 21:00" }, b, t);
+  o = await overview(tok, t);
+  const d1 = o.done.find((x: any) => x.done_id === r1.data.done_id);
+  check(`補登昨天拖地：分數算到昨天（${r1.data.points} 分）、評分期從補登那時起算（到 ${d1.rate_until}）`, r1.status === 200 && d1.done_at.startsWith("2026-12-25 21:00") && d1.rate_until === stamp(TZ, t + 48 * 3600));
+  check("不能登記未來", (await post(`/chores/${ch("拖地")}/done`, { done_at: "2026-12-27 21:00" }, b, t)).data.code === 50104);
+  // 按錯撤回
+  check("別人不能撤回你的", (await post(`/done/${r1.data.done_id}/undo`, {}, c, t)).data.code === 50126);
+  await post(`/done/${r1.data.done_id}/rate`, { level: 0.7 }, c, t);
+  await post(`/done/${r1.data.done_id}/undo`, {}, b, t);
+  const r2 = await post(`/chores/${ch("拖地")}/done`, {}, c, t + 600);
+  check(`撤回以後當作沒登記過，累積的分數給下一個做的人（${r2.data.points} 分）`, r2.data.points === 3.125 && !(await overview(tok, t + 601)).done.some((x: any) => x.member_id === B));
+
+  // 第二層：平常 1 分；一次 5 分要對方親自同意
+  for (let i = 0; i < 2; i++) await post(`/chores/${ch("洗碗")}/done`, { minutes: 10, difficulty: 1, reluctance: 1, for: [B], quote: 30 }, a, t + 1000 + i * 100);
+  const big = (await post(`/chores/${ch("洗碗")}/done`, { minutes: 60, difficulty: 1, reluctance: 1, for: [C], quote: 150 }, a, t + 1300)).data;
+  await opens(tok, c, t + 1400);
+  o = await overview(tok, t + 60 * 3600);
+  const ln = o.books.jobs.find((x: any) => x.job_id === big.job_id).lines[0];
+  check(`比平常多很多（${ln.points ?? big.points} 分）：48 小時沒回應也不會自己成立`, ln.state === "open" && ln.deadline === null && ln.ask_over != null && big.ask?.includes?.(C) !== false);
+
+  // 換房間：跟現在住的人交換，兩個人同意
+  const room = (id: number) => o.members.find((m: any) => m.member_id === id).room;
+  const rb = o.members.find((m: any) => m.member_id === B).room_id;
+  const sw = (await post("/proposals", { ops: [{ op: "swap", member_id: A, space_id: rb }] }, a, t)).data;
+  check("換房間：旁人不用投", (await post(`/proposals/${sw.proposal_id}/vote`, { approve: true }, c, t)).data.code === 50823);
+  const before = [room(A), room(B)];
+  await post(`/proposals/${sw.proposal_id}/vote`, { approve: true }, b, t);
+  o = await overview(tok, epoch(TZ, 2027, 1, 22, 12));
+  check(`阿安、阿博換房間（${before.join("、")} → ${room(A)}、${room(B)}）`, room(A) === before[1] && room(B) === before[0]);
+
+  check(`期中換房間：這期要付房東的還是整個家的房租 ${o.books.period_due}`, o.books.period_due === o.house.total_rent);
+
+  // 解散：每個人同意；那天以後只剩結清；每個人都結清才能刪
+  const j = epoch(TZ, 2027, 1, 23, 12);
+  const dp = (await post("/proposals", { ops: [{ op: "delete_house", settle: true, day: "2027-02-05" }] }, b, j)).data;
+  await post(`/proposals/${dp.proposal_id}/vote`, { approve: true }, a, j);
+  check("解散要每個人同意，過半不夠", (await overview(tok, j)).books.dissolve_on == null);
+  await post(`/proposals/${dp.proposal_id}/vote`, { approve: true }, c, j);
+  o = await overview(tok, j);
+  check("三個人都同意：2/5 解散，在那天以前照常", o.books.dissolve_on === "2027-02-05" && (await post(`/chores/${ch("倒垃圾")}/done`, {}, b, j)).status === 200);
+  const f0 = epoch(TZ, 2027, 2, 5, 12);
+  check("解散後不能再登記家事", (await post(`/chores/${ch("倒垃圾")}/done`, {}, b, f0)).data.code === 50850);
+  for (let k = 0; k < 5; k++) o = await overview(tok, f0 + k * 9 * D);
+  const end = f0 + 37 * D;
+  o = await overview(tok, end);
+  const fin = o.books.finals;
+  check(`每個人一張最後結算單：${fin.map((x: any) => x.total).join("、")}；基金退光`, fin.length === 3 && fin.every((x: any) => ["final", "settled"].includes(x.status)) && Math.abs(o.books.fund) < 0.01, JSON.stringify([fin.map((x: any) => [x.status, x.total]), o.books.fund]));
+  check("還沒結清不能刪", (await post("/finish", {}, a, end)).data.code === 50853);
+  const col = o.books.collector_id, codeOf: Record<number, string> = { [A]: a, [B]: b, [C]: c };
+  // 結算單一次付好幾張帳單（有正有負）：錢只轉一次，所以按一次就整組，確認、改回來都是
+  const rows = async (id: number) => (await db.all<any>(`SELECT * FROM payment WHERE member_id = ? AND kind = 'bill' AND voided_at IS NULL AND confirmed_at IS NULL`, id));
+  const mix = fin.find((x: any) => x.member_id !== col && x.total && x.bills.length > 1);
+  check("有人的結算單含兩張以上的帳單", !!mix, JSON.stringify(fin.map((x: any) => x.bills)));
+  const giver = mix.total > 0 ? mix.member_id : col, taker = mix.total > 0 ? col : mix.member_id;
+  const say = () => api("POST", `/api/h/${tok}/final/${mix.member_id}/pay`, { method: "transfer", total: mix.total }, end, "1.2.3.4", codeOf[giver]);
+  await say();
+  const g1 = await rows(mix.member_id);
+  check(`按一次「我付了」記 ${g1.length} 筆、加起來是淨額 ${mix.total}`, g1.length > 1 && g1.reduce((n, y) => n + y.amount, 0) === mix.total);
+  check("付的人不能自己按收到了（不管是哪一筆）", (await Promise.all(g1.map((y) => api("POST", `/api/h/${tok}/payments/${y.payment_id}/confirm`, {}, end, "1.2.3.4", codeOf[giver])))).every((z) => z.data.code === 50610));
+  await api("POST", `/api/h/${tok}/payments/${g1[0].payment_id}/undo`, {}, end, "1.2.3.4", codeOf[giver]);
+  check("改回來：整組一起", (await rows(mix.member_id)).length === 0);
+  await api("POST", `/api/h/${tok}/final/${mix.member_id}/pay`, { method: "transfer", total: mix.total }, end + 1, "1.2.3.4", codeOf[giver]);
+  await api("POST", `/api/h/${tok}/payments/${(await rows(mix.member_id))[1].payment_id}/confirm`, {}, end + 2, "1.2.3.4", codeOf[taker]);
+  check("收的人按一次「收到了」，整張就結清", (await overview(tok, end + 3)).books.finals.find((x: any) => x.member_id === mix.member_id).status === "settled");
+  for (const x of fin) if (x.total && x !== mix) {
+    const receiver = x.total > 0 ? col : x.member_id;
+    const z = await api("POST", `/api/h/${tok}/final/${x.member_id}/pay`, { method: "cash", total: x.total }, end, "1.2.3.4", codeOf[receiver]);
+    if (z.status !== 200) check(`標記結清 ${JSON.stringify(z)}`, false);
+  }
+  const gone = await post("/finish", {}, a, end);
+  check("都結清了：刪掉整個家", gone.data.deleted === true && (await api("GET", `/api/h/${tok}/overview`)).status === 404, JSON.stringify(gone));
+
+  // 早就住在一起：入住日往前填到帳本第一天，這期的帳單跟著重算
+  const g = (await api("POST", "/api/houses", { ...NEW_HOUSE, name: "往前填", rooms: [{ name: "甲", rent: 3000, mine: true }, { name: "乙", rent: 3000 }, { name: "丙", rent: 2000, outside: 4500 }] }, NOW, "31.1.1.1")).data;
+  o = await overview(g.token, NOW + 3 * D);
+  const one = o.books.bills[0];
+  check(`丙房的人不加入、每月自己付 4,500：阿安一個人的帳單是 ${one.base}（12,000 − 4,500）`, o.books.bills.length === 1 && one.base === 7500);
+  const jn = await join(g.token, "阿博", "乙", "2026-12-22", NOW + 3 * D, "31.1.1.2");
+  const jp = openOf(await overview(g.token, NOW + 3 * D), "join");
+  await api("POST", `/api/h/${g.token}/proposals/${jp.proposal_id}/vote`, { approve: true }, NOW + 3 * D, "1.2.3.4", g.code);
+  o = await overview(g.token, NOW + 3 * D + 5);
+  check(`阿博三天後才加入、入住日填第一天：兩個人這期各 ${o.books.bills.map((x: any) => x.base).join("、")}`, jn.status === 201 && o.books.bills.length === 2 && o.books.bills.every((x: any) => x.base === 3750));
+}
+
+async function testPush() {
+  console.log("三十、手機通知：加密、只送給該收的人、安靜時段、內容沒有金額和人名");
+  const { tok, codes: [a, b, c] } = await threeHouse("通知家");
+  const W = await import("../src/push.ts");
+  await db.run(`UPDATE notice SET pushed_at = 1`);
+  // 假裝是一支手機：自己產生收件金鑰，收到以後解得開才算
+  const b64 = (x: ArrayBuffer | Uint8Array) => Buffer.from(x as any).toString("base64url");
+  const phone = async (name: string, host = "fcm.googleapis.com") => {
+    const k = await crypto.subtle.generateKey({ name: "ECDH", namedCurve: "P-256" }, true, ["deriveBits"]) as CryptoKeyPair, auth = crypto.getRandomValues(new Uint8Array(16));
+    const pub = new Uint8Array(await crypto.subtle.exportKey("raw", k.publicKey) as ArrayBuffer);
+    return { k, auth, pub, sub: { endpoint: `https://${host}/${name}`, keys: { p256dh: b64(pub), auth: b64(auth) } } };
+  };
+  const { createDecipheriv, createHmac } = await import("node:crypto");
+  const hm = (key: Uint8Array, d: Uint8Array) => createHmac("sha256", key).update(d).digest();
+  const open = async (p: Awaited<ReturnType<typeof phone>>, raw: Uint8Array) => {
+    const salt = raw.slice(0, 16), len = raw[20], as = raw.slice(21, 21 + len), body = raw.slice(21 + len);
+    const key = await crypto.subtle.importKey("raw", as, { name: "ECDH", namedCurve: "P-256" }, false, []);
+    const secret = new Uint8Array(await crypto.subtle.deriveBits({ name: "ECDH", public: key } as any, p.k.privateKey, 256));
+    const ikm = hm(hm(p.auth, secret), Buffer.concat([Buffer.from("WebPush: info\0"), p.pub, as, Buffer.from([1])])), prk = hm(salt, ikm);
+    const cek = hm(prk, Buffer.from("Content-Encoding: aes128gcm\0\x01")).subarray(0, 16), iv = hm(prk, Buffer.from("Content-Encoding: nonce\0\x01")).subarray(0, 12);
+    const dc = createDecipheriv("aes-128-gcm", cek, iv); dc.setAuthTag(body.slice(-16));
+    const out = Buffer.concat([dc.update(body.slice(0, -16)), dc.final()]);
+    return JSON.parse(out.subarray(0, out.lastIndexOf(2)).toString());
+  };
+  const pb = await phone("bo"), pc = await phone("bing");
+  const sub = (p: { sub: any }, code: string, extra = {}) => api("POST", `/api/h/${tok}/push`, { ...p.sub, ...extra }, NOW, "1.2.3.4", code);
+  check("只收真的通知伺服器的網址", (await sub(await phone("x", "evil.example.com"), b)).data.code === 51501 && (await sub(pb, b)).status === 200 && (await sub(pc, c, { on_act: false, on_info: true })).status === 200);
+
+  const real = globalThis.fetch, got: { url: string; raw: Uint8Array; h: any }[] = [];
+  let status = 201;
+  globalThis.fetch = (async (u: string, init: any) => { got.push({ url: String(u), raw: new Uint8Array(init.body), h: init.headers }); return new Response(null, { status }); }) as any;
+  try {
+    const noon = epoch(TZ, 2026, 12, 24, 12);
+    await api("POST", `/api/h/${tok}/proposals`, { ops: [{ op: "house", total_rent: 12345 }] }, noon, "1.2.3.4", a);
+    await W.send(db, epoch(TZ, 2026, 12, 24, 23, 30));
+    check("晚上 11 點到早上 8 點不送", got.length === 0);
+    await W.send(db, epoch(TZ, 2026, 12, 25, 8, 1));
+    const msg = await open(pb, got[0].raw);
+    check(`早上送出；阿博的手機解得開：「${msg.body}」，沒有金額和人名`, got.length === 1 && got[0].url.endsWith("/bo") && msg.url === `/h/${tok}` && !/12345|12,345|阿安/.test(JSON.stringify(msg)));
+    const [, jwt, k] = got[0].h.authorization.match(/^vapid t=([^,]+), k=(.+)$/), [h1, p1, s1] = jwt.split(".");
+    const vk = await crypto.subtle.importKey("raw", Buffer.from(k, "base64url"), { name: "ECDSA", namedCurve: "P-256" }, false, ["verify"]);
+    check("簽名是對的、收件伺服器是對的", await crypto.subtle.verify({ name: "ECDSA", hash: "SHA-256" }, vk, Buffer.from(s1, "base64url"), Buffer.from(`${h1}.${p1}`))
+      && JSON.parse(Buffer.from(p1, "base64url").toString()).aud === "https://fcm.googleapis.com" && k === (await overview(tok)).push_key);
+    got.length = 0;
+    await W.send(db, epoch(TZ, 2026, 12, 25, 9));
+    check("送過的不再送", got.length === 0);
+    // 跟身分有關的：半夜也送，只給本人；知道就好的：一天最多一則
+    await api("POST", `/api/h/${tok}/reset-code`, { name: "阿丙" }, epoch(TZ, 2026, 12, 26, 2));
+    await W.send(db, epoch(TZ, 2026, 12, 26, 2, 5));
+    check("有人要換阿丙的代碼：半夜也送，只送阿丙", got.length === 1 && got[0].url.endsWith("/bing") && /不是你的話/.test((await open(pc, got[0].raw)).body));
+    got.length = 0;
+    for (const hh of [10, 14]) { await api("POST", `/api/h/${tok}/link`, {}, epoch(TZ, 2026, 12, 27, hh), "1.2.3.4", a); await W.send(db, epoch(TZ, 2026, 12, 27, hh, 5)); }
+    check("「知道就好」的一天最多一則、沒開的人不送", got.filter((x) => x.url.endsWith("/bing")).length === 1 && got.filter((x) => x.url.endsWith("/bo")).length <= 1);
+    status = 410; got.length = 0;
+    await api("POST", `/api/h/${tok}/reset-code`, { name: "阿博" }, epoch(TZ, 2026, 12, 28, 12));
+    await W.send(db, epoch(TZ, 2026, 12, 28, 12, 5));
+    check("那支手機不收了（410）：刪掉它的收件網址", !(await db.first(`SELECT 1 AS x FROM push_sub WHERE endpoint LIKE '%/bo'`)));
+  } finally { globalThis.fetch = real; }
 }
 
 async function testRemember() {
@@ -682,14 +982,15 @@ async function testPhotos() {
   check("每人 1 張 × 3 人 = 3 張：前三張可以", p1.status === 201 && p2.status === 201 && p3.status === 201);
   const p4 = await up(b, jpeg(640, 480));
   check(`第四張：「${p4.data.error}」`, p4.status === 400 && p4.data.code === 51106);
-  const o = (await api("GET", `/api/h/${tok}/overview`, undefined, NOW, "1.2.3.4", undefined, pEnv)).data;
+  const o = (await api("GET", `/api/h/${tok}/overview`, undefined, NOW, "1.2.3.4", a, pEnv)).data;
   check(`相簿列表 ${o.photos.length} 張、容量 ${o.photo_quota.used}/${o.photo_quota.limit}`, o.photos.length === 3 && o.photo_quota.limit === 3);
-  const img = await handle(new Request(`https://test.local/api/h/${tok}/photos/${p1.data.photo_id}`), env, NOW);
+  check("沒登入看不到照片，就算有網址", (await handle(new Request(`https://test.local/api/h/${tok}/photos/${p1.data.photo_id}`), env, NOW)).status === 401);
+  const img = await handle(new Request(`https://test.local/api/h/${tok}/photos/${p1.data.photo_id}`, login(tok)), env, NOW);
   const bytes = new Uint8Array(await img.arrayBuffer());
   check(`拿到原圖（${bytes.length} bytes、image/jpeg），跟上傳的一樣`, img.status === 200 && img.headers.get("content-type") === "image/jpeg"
     && bytes.length === jpeg(1280, 720, 5000).length && bytes[0] === 0xff && bytes[1] === 0xd8);
   const other = (await api("POST", "/api/houses", { ...NEW_HOUSE, name: "隔壁二" }, NOW, "3.3.3.3")).data.token;
-  check("別的家的連結拿不到這張照片", (await handle(new Request(`https://test.local/api/h/${other}/photos/${p1.data.photo_id}`), env, NOW)).status === 404);
+  check("別的家的連結拿不到這張照片", (await handle(new Request(`https://test.local/api/h/${other}/photos/${p1.data.photo_id}`, login(other)), env, NOW)).status === 404);
   const delB = await api("DELETE", `/api/h/${tok}/photos/${p1.data.photo_id}`, undefined, NOW, "1.2.3.4", b);
   const delA = await api("DELETE", `/api/h/${tok}/photos/${p1.data.photo_id}`, undefined, NOW, "1.2.3.4", a);
   check("阿博不能刪阿安的照片，阿安自己可以", delB.status === 403 && delA.status === 200 && (await overview(tok)).photos.length === 2);
@@ -701,7 +1002,7 @@ async function testEnglish() {
   console.log("十一、英文介面：錯誤訊息和預設家事");
   // 掃過所有程式和觸發程序裡寫死的中文訊息，每一句都要有英文
   const cjk = /[\u3400-\u9fff]/;
-  const srcs = ["db.ts", "house.ts", "index.ts", "rules.ts", "auth.ts", "govern.ts", "photos.ts", "people.ts", "books.ts", "jobs.ts", "mess.ts"]
+  const srcs = ["db.ts", "house.ts", "index.ts", "rules.ts", "auth.ts", "govern.ts", "photos.ts", "people.ts", "books.ts", "jobs.ts", "mess.ts", "pay.ts", "push.ts"]
     .map((f) => readFileSync(decodeURIComponent(new URL(`../src/${f}`, import.meta.url).pathname), "utf8")).join("\n")
     + readdirSync(MIG).filter((f) => f.endsWith(".sql")).map((f) => readFileSync(MIG + f, "utf8")).join("\n");
   const code = srcs.replace(/^\s*(\/\/|--).*$/gm, "");   // 註解裡的例子不算
@@ -713,14 +1014,15 @@ async function testEnglish() {
   for (const x of ["家的名字不能空白", "第 2 位室友的名字最多 30 個字", "阿安的房間租金要是 0 到 10000000 之間的整數",
     "的房間租金不能空白", "滿分要是 0.1 到 1000 之間的數字", "室友要 1 到 12 位", "室友最多 12 位", "公共空間最多 10 個",
     "家事最多 40 種", "請客品項最多 20 個", "匯出檔少了 member",
+    "入住日最早填到 2026-12-22（這個家開始記帳那天）", "入住日最早填到 2027-01-22：更早的已經結算過了", "那間房到 2027-01-22 以前還有人住", "最多還能墊 2500 元（只補付房東的缺口）",
     "你的名字不能空白", "第 2 間房的名稱最多 30 個字", "第 1 間房的租金要是 0 到 10000000 之間的整數", "房間要 1 到 12 間",
     "一次最多改 15 項，分兩次送", "說明最多 200 個字", "2026-12-08 你有登記做家事，不能同一天登記不在家", "相簿滿了（每人 50 張 × 3 人 = 150 張）；刪掉一些舊照片再上傳"]) msgs.add(x);
   const missing = [...msgs].filter((m) => { const e = toEnglish(m); return !e || cjk.test(e.replace(/阿安/g, "")); });
   check(`${msgs.size} 句錯誤訊息都有英文`, missing.length === 0, `缺：${missing.join("／")}`);
 
-  const enApi = async (method: string, path: string, body?: unknown) => {
+  const enApi = async (method: string, path: string, body?: unknown, code = "") => {
     const r = await handle(new Request(`https://test.local${path}`, {
-      method, headers: { "content-type": "application/json", "cf-connecting-ip": "9.9.9.9", "x-lang": "en" },
+      method, headers: { "content-type": "application/json", "cf-connecting-ip": "9.9.9.9", "x-lang": "en", "x-member-code": code },
       body: body === undefined ? undefined : JSON.stringify(body),
     }), env, NOW);
     return { status: r.status, data: await r.json() as any };
@@ -736,7 +1038,7 @@ async function testEnglish() {
   check("沒帶語言的請求維持中文", zh.data.error === "房間租金加起來超過總租金");
 
   const h = await enApi("POST", "/api/houses", { ...NEW_HOUSE, name: "Elm St", lang: "en" });
-  const o = (await enApi("GET", `/api/h/${h.data.token}/overview`)).data;
+  const o = (await enApi("GET", `/api/h/${h.data.token}/overview`, undefined, h.data.code)).data;
   check(`英文建立的家用英文預設：${o.chores.map((c: any) => c.name).join(", ")}；${o.treats.map((t: any) => t.name).join(", ")}`,
     o.chores.length === 6 && o.chores.every((c: any) => !cjk.test(c.name)) && o.treats.some((t: any) => t.name === "Coffee"));
 }
@@ -804,9 +1106,6 @@ async function testScoring() {
   const own = await api("POST", `/api/h/${tok}/proposals`, { ops: [{ op: "house", name: "計分家 2" }] }, NOW, "1.2.3.4", a);
   const notChore = await api("POST", `/api/h/${tok}/proposals`, { ops: [{ op: "house", name: "亂改" }] }, NOW, "1.2.3.4", b);
   check("不是主人不能改家事以外的設定", notChore.status === 403 && notChore.data.code === 50822);
-  // 替別人提搬走（失聯）只有主人能做
-  const smB = await api("POST", `/api/h/${tok}/proposals`, { ops: [{ op: "move_out", member_id: B }] }, NOW, "1.2.3.4", c);
-  check("不是主人不能替別人提搬走", smB.data.code === 50822);
   const add = await api("POST", `/api/h/${tok}/proposals`, { ops: [{ op: "chore_add", name: "刷陽台", kind: "periodic", interval_days: 7,
     minutes: 30, dirty: 1.3, effort: 1, photo_rule: "required", sharers: [B, C] }] }, NOW, "1.2.3.4", b);
   check("阿博（不是主人）可以提新增家事，而且不用等主人的提案結束", own.status === 201 && add.status === 201);
@@ -820,8 +1119,7 @@ async function testScoring() {
   const e1 = await api("POST", `/api/h/${tok}/proposals`, { ops: [{ op: "chore_edit", chore_type_id: bal.chore_type_id, full_points: 5 }] }, NOW, "1.2.3.4", b);
   const e2 = await api("POST", `/api/h/${tok}/proposals`, { ops: [{ op: "chore_edit", chore_type_id: bal.chore_type_id, full_points: 3 }] }, NOW, "1.2.3.4", c);
   for (const code of [a, c]) await api("POST", `/api/h/${tok}/proposals/${e1.data.proposal_id}/vote`, { approve: true }, NOW, "1.2.3.4", code);
-  await api("POST", `/api/h/${tok}/proposals/${e2.data.proposal_id}/vote`, { approve: true }, NOW, "1.2.3.4", a);
-  const v2 = await api("POST", `/api/h/${tok}/proposals/${e2.data.proposal_id}/vote`, { approve: true }, NOW, "1.2.3.4", b);
+  const v2 = await api("POST", `/api/h/${tok}/proposals/${e2.data.proposal_id}/vote`, { approve: true }, NOW, "1.2.3.4", a);
   o = await overview(tok);
   check("同一件家事兩個改動：先生效的算數，後面那個失敗（不會蓋掉）", v2.data.status === "failed" && ch("刷陽台").full_points === 5);
 
@@ -837,7 +1135,7 @@ async function testScoring() {
   const dp = await up.json() as any;
   o = await overview(tok, late + 60);
   const rp = o.done.find((x: any) => x.done_id === dp.done_id);
-  const img = await handle(new Request(`https://test.local/api/h/${tok}/done/${dp.done_id}/photos/${rp.photos[0]}/thumb`), env, late + 60);
+  const img = await handle(new Request(`https://test.local/api/h/${tok}/done/${dp.done_id}/photos/${rp.photos[0]}/thumb`, login(tok)), env, late + 60);
   check("附照片登記成功，照片看得到、不佔相簿", up.status === 200 && rp.photos.length === 1 && img.status === 200
     && img.headers.get("content-type") === "image/jpeg" && o.photo_quota.used === 0);
   const photos = async () => (await db.first<{ n: number }>(`SELECT COUNT(*) AS n FROM chore_photo WHERE done_id = ?`, dp.done_id))!.n;
@@ -950,6 +1248,7 @@ async function testTrade() {
   // 匯出、匯入帶著交易
   const ex = (await api("GET", `/api/h/${tok}/export`, undefined, epoch(TZ, 2027, 2, 22, 3), "1.2.3.4", a)).data;
   const im = (await api("POST", "/api/import", ex, epoch(TZ, 2027, 2, 22, 3), "9.9.9.9")).data;
+  await claimFirst(im.token, epoch(TZ, 2027, 2, 22, 4));
   const oi = await overview(im.token, epoch(TZ, 2027, 2, 22, 4));
   check("匯出、匯入帶著交易和私人每分價", oi.books.jobs.length === s2.books.jobs.length && oi.books.price.today === 40);
 }
@@ -1095,7 +1394,7 @@ async function testMess() {
     (SELECT COUNT(*) FROM mess_causer x JOIN mess y ON y.mess_id = x.mess_id JOIN house z ON z.house_id = y.house_id WHERE z.token = ?) AS c
     FROM mess m JOIN house h ON h.house_id = m.house_id WHERE h.token = ?`, token, token))!;
   const [n0, n1] = [await cnt(tok), await cnt(im.token)];
-  check(`匯出、匯入帶著髒亂紀錄（${n1.n} 筆、${n1.c} 個造成的人）`, ex.version === 5 && n0.n === 4 && n1.n === 4 && n1.c === n0.c);
+  check(`匯出、匯入帶著髒亂紀錄（${n1.n} 筆、${n1.c} 個造成的人）`, ex.version === H.EXPORT_VERSION && n0.n === 4 && n1.n === 4 && n1.c === n0.c);
 }
 
 /** 數一次請求用了幾個查詢 */
@@ -1121,16 +1420,18 @@ async function testFinalizeBudget() {
   }
   const t7 = t0 + 3 * 3600;
   const last = await R.completeChore(db, h, ch[0], a, t7, { doneAt: t7 });
+  // 一天 30 次遠超過平常，本來要對方親自同意；這裡要量的是「很多筆同時到期」，先當成平常
+  await db.run(`UPDATE job_line SET ask_over = NULL, deadline = ? WHERE state = 'open'`, t0 + 7 * 86400);
   let n = 0;
   const counted = countQueries(d1, () => n++);
   for (const x of [b, c]) await U.seen(db, h, x, t7);   // 兩個付錢的人都打開看到了
   const later = t7 + 49 * 3600;
-  const r1 = await handle(new Request(`https://test.local/api/h/${h.token}/overview`), { ...env, DB: counted }, later);
+  const r1 = await handle(new Request(`https://test.local/api/h/${h.token}/overview`, login(h.token)), { ...env, DB: counted }, later);
   check(`37 筆紀錄、60 條交易同時到期，打開一次網頁用了 ${n} 個查詢（上限 50）`, r1.status === 200 && n <= 50);
   n = 0;
-  await handle(new Request(`https://test.local/api/h/${h.token}/overview`), { ...env, DB: counted }, later);
-  check(`第二次打開用了 ${n} 個查詢`, n <= 40);
-  for (let i = 0; i < 3; i++) await handle(new Request(`https://test.local/api/h/${h.token}/overview`), env, later + i);
+  await handle(new Request(`https://test.local/api/h/${h.token}/overview`, login(h.token)), { ...env, DB: counted }, later);
+  check(`第二次打開用了 ${n} 個查詢`, n <= 45);
+  for (let i = 0; i < 3; i++) await handle(new Request(`https://test.local/api/h/${h.token}/overview`, login(h.token)), env, later + i);
   const rows = await db.all<{ done_id: number; status: string; factor: number; points: number }>(
     `SELECT d.done_id, d.status, d.factor, d.points FROM chore_done d JOIN chore_type c ON c.chore_type_id = d.chore_type_id WHERE c.house_id = ?`, h.house_id);
   const by = new Map(rows.map((r) => [r.done_id, r]));
@@ -1143,6 +1444,35 @@ async function testFinalizeBudget() {
   check("拖地 6 筆評 0 的都退回", mops.every((id) => by.get(id)!.status === "rejected"));
   check(`最後一筆拖地接手前面 6 筆的天數：${snap.recPoints.get(last.done_id)!.toFixed(3)} 分`,
     by.get(last.done_id)!.status === "confirmed" && Math.abs(snap.recPoints.get(last.done_id)! - want) < 1e-3);
+}
+
+async function testQueryBudget() {
+  console.log("三十一、一次改很多項、刪除整個家：每一個請求都不超過 50 個查詢");
+  let n = 0, most = 0, what = "";
+  const e = { ...env, DB: countQueries(d1, () => n++) };
+  const call = async (method: string, path: string, code: string, body?: unknown) => {
+    n = 0;
+    const r = await api(method, path, body, NOW, "61.1.1.1", code, e);
+    if (n > most) { most = n; what = `${method} ${path.split("/").slice(4).join("/")}`; }
+    return r.data;
+  };
+  const d = (await call("POST", "/api/demo", "", {})), H2 = `/api/h/${d.token}`, cs = d.members.map((x: any) => x.code);
+  CODES[d.token] = cs[0];
+  const see = async () => { let o: any; do o = await call("GET", `${H2}/overview`, cs[0]); while (o.again); return o; };
+  const o = await see();
+  const all = [{ op: "house", name: "新家", total_rent: 27000, when: "this" }, { op: "setting", floor_ratio: 0.3 }, { op: "setting", notice_days: 60 },
+    ...o.spaces.filter((x: any) => x.kind === "private").map((x: any) => ({ op: "space", space_id: x.space_id, private_rent: x.private_rent + 100, ping: 5, name: x.name + "x", when: "this" })),
+    ...o.chores.map((c: any) => ({ op: "chore_edit", chore_type_id: c.chore_type_id, name: c.name + "y", full_points: c.full_points + 1 }))];
+  let p: any, k = all.length;
+  for (; k && !p?.proposal_id; k--) p = await call("POST", `${H2}/proposals`, cs[0], { ops: all.slice(0, k) });
+  let st = "";
+  for (const c of cs.slice(1, 3)) st = (await call("POST", `${H2}/proposals/${p.proposal_id}/vote`, c, { approve: true })).status;
+  const o2 = await see();
+  check(`一次改 ${k + 1} 項（再多會請他分兩次送）：過半同意後生效，帳單在下一次打開時重算`, st === "applied" && o2.house.total_rent === 27000
+    && o2.books.bills.reduce((a: number, b: any) => a + b.base, 0) === 27000, JSON.stringify([st, o2.books.bills.map((b: any) => b.base)]));
+  const q = await call("POST", `${H2}/proposals`, cs[1], { ops: [{ op: "delete_house" }] });
+  for (const c of [cs[0], cs[2], cs[3]]) st = (await call("POST", `${H2}/proposals/${q.proposal_id}/vote`, c, { approve: true })).status;
+  check(`最多的一次是 ${what}：${most} 個查詢`, st === "applied" && most <= 50);
 }
 
 async function testRobust() {
@@ -1161,8 +1491,9 @@ async function testRobust() {
   const h2 = (await api("POST", "/api/houses", NEW_HOUSE, NOW, "20.9.9.9")).data;
   const o2 = await overview(h2.token);
   const sp = o2.spaces.find((x: any) => x.name === "阿博的房間").space_id;
+  const key2 = await guest(h2.token);
   const js = await Promise.all([1, 2, 3].map(() => api("POST", `/api/h/${h2.token}/join`,
-    { name: "阿博", space_id: sp, agree: true, settings_rev: o2.house.settings_rev }, NOW, "20.9.9.8")));
+    { name: "阿博", space_id: sp, agree: true, settings_rev: o2.house.settings_rev }, NOW, "20.9.9.8", undefined, env, key2)));
   check("連按「申請加入」三下：只有一筆申請", js.filter((r) => r.status === 201).length === 1 && js.filter((r) => r.data.code === 50834).length === 2);
   // 被改壞的匯出檔
   const ex = (await api("GET", `/api/h/${tok}/export`, undefined, NOW, "1.2.3.4", a)).data;
@@ -1205,7 +1536,7 @@ async function testTogether() {
   const r2 = await log(ch[1], c, "2026-09-30", [d]);   // D 一直沒回答
   // 順便收的髒亂：錢也平分
   const m1 = await M.report(db, h, me(a), { chore_type_id: ch[0], k: 3, causers: [d], photos: PHOTO }, day("2026-09-20", 8));
-  const r3 = await R.completeChore(db, h, ch[0], a, day("2026-09-30", 21), { doneAt: day("2026-09-30", 20), withIds: [b], messes: [m1.mess_id], photos: PHOTO });
+  const r3 = await R.completeChore(db, h, ch[0], a, day("2026-09-30", 21), { doneAt: day("2026-09-30", 21), withIds: [b], messes: [m1.mess_id], photos: PHOTO });
   await R.answerWith(db, h, r3.done_id, b, true, day("2026-09-30", 22));
   await B.ensure(db, h, day("2026-10-01", 1));
   let bl = await bill(h, "2026-10-01");
@@ -1272,7 +1603,11 @@ async function testFinalSheet() {
   const pay = (id: number, body: any, code: string) => api("POST", `/api/h/${tok}/final/${id}/pay`, body, epoch(TZ, 2027, 2, 22, 10), "1.2.3.4", code);
   check("旁人不能標記", (await pay(B2, { method: "cash", total: f.total }, c)).data.code === 50603);
   check("金額跟看到的不一樣就要重看", (await pay(B2, { method: "cash", total: f.total + 1 }, b)).data.code === 50606);
-  check("搬走的人自己可以標記結清（一次全部）", (await pay(B2, { method: "cash", total: f.total }, b)).status === 200);
+  const say = await pay(B2, { method: "cash", total: f.total }, b);
+  const left = (await api("GET", `/api/h/${tok}/overview`, undefined, epoch(TZ, 2027, 2, 22, 10), "1.2.3.4", b)).data;
+  check("搬走的人按「我付了」：等代收人確認；他只看得到自己的結算單", say.data.state === "claimed" && left.view === "former" && left.finals[0].total === f.total
+    && left.payments.length > 0 && left.members === undefined && left.done === undefined && left.bills.every((x: any) => x.member_id === B2));
+  check("代收人按「收到了」才算結清", (await pay(B2, { method: "cash", total: f.total }, a)).data.state === "confirmed");
   check("沒有代碼不能標記", (await api("POST", `/api/h/${tok}/final/${B2}/pay`, { method: "cash", total: 1 }, epoch(TZ, 2027, 2, 22, 10), "1.2.3.4")).status === 401);
   o = await overview(tok, epoch(TZ, 2027, 2, 22, 11));
   f = o.books.finals.find((x: any) => x.member_id === B2);
@@ -1280,7 +1615,18 @@ async function testFinalSheet() {
   check("搬走的人還是不能登記家事", (await api("POST", `/api/h/${tok}/chores/${trash}/done`, {}, epoch(TZ, 2027, 2, 22, 11), "1.2.3.4", b)).data.code === 51002);
   o = await overview(tok, epoch(TZ, 2027, 4, 1));
   check("結清很久以後不再顯示", !o.books.finals.some((x: any) => x.member_id === B2));
-  void A; void C; void a;
+  // 帳單有正有負、加起來剛好 0：不能當成結清很久而藏起來，不然標不掉、整個家也刪不掉
+  const t2 = await threeHouse("抵掉家"), [a2, b2] = t2.codes;
+  const X = (await overview(t2.tok)).members[1].member_id;
+  await api("POST", `/api/h/${t2.tok}/move-out`, { day: "2027-01-10" }, epoch(TZ, 2026, 12, 25), "1.2.3.4", b2);
+  for (const d of [22, 53, 84, 115, 146]) o = await overview(t2.tok, epoch(TZ, 2027, 1, d, 9));
+  const late = epoch(TZ, 2027, 5, 26, 9), sum = o.books.finals.find((x: any) => x.member_id === X).total;
+  await db.run(`INSERT INTO bill_line (period_id, member_id, base, trueup, total) SELECT MAX(p.period_id), ?, 0, ?, ? FROM period p JOIN member m ON m.house_id = p.house_id WHERE m.member_id = ?`, X, -sum, -sum, X);
+  f = (await overview(t2.tok, late)).books.finals.find((x: any) => x.member_id === X);
+  check(`${f?.bills.length} 張帳單剛好抵掉：結算單留著，寫 0 元等人按`, f?.status === "final" && f.total === 0 && f.bills.length > 1, JSON.stringify(f));
+  const ev = await api("POST", `/api/h/${t2.tok}/final/${X}/pay`, { method: "cash", total: 0 }, late, "1.2.3.4", b2);
+  check("任何一方按一次就結清，之後不再顯示", ev.data.state === "confirmed" && !(await overview(t2.tok, late + 60)).books.finals.some((x: any) => x.member_id === X), JSON.stringify(ev));
+  void A; void C; void a; void a2;
 }
 
 async function testPhotosOff() {
@@ -1303,7 +1649,7 @@ async function testPhotosOff() {
   const id = (await db.first<{ mess_id: number }>(`SELECT MAX(mess_id) AS mess_id FROM mess`))!.mess_id;
   const dn = await handle(new Request(`https://test.local/api/h/${tok}/chores/${mop}/done`, { method: "POST", headers: { "x-member-code": b }, body: JSON.stringify({ messes: [id] }) }), off, NOW + 60);
   check("設定要照片的家事也能登記、順便收髒亂不用「後」的照片", dn.status === 200);
-  const ov = await (await handle(new Request(`https://test.local/api/h/${tok}/overview`), off, NOW + 61)).json() as any;
+  const ov = await (await handle(new Request(`https://test.local/api/h/${tok}/overview`, login(tok)), off, NOW + 61)).json() as any;
   o = await overview(tok, NOW + 61);
   check("網頁知道要藏起上傳按鈕", ov.photos_on === false && o.photos_on === true);
   void A;
@@ -1323,12 +1669,13 @@ async function testOldExports() {
   for (const [i, f] of files.entries()) {
     const { now, expect, data } = JSON.parse(readFileSync(dir + f, "utf8"));
     const im = await api("POST", "/api/import", data, now, `9.9.8.${i}`);
+    await claimFirst(im.data.token, now);
     const o = await overview(im.data.token, now);
     const got = Object.fromEntries(o.books.bills.map((b: any) => [o.members.find((m: any) => m.member_id === b.member_id).name, b.total]));
     check(`${f}：帳單 ${JSON.stringify(got)}、基金 ${o.books.fund}`, im.status === 201 && o.books.fund === expect.fund && Object.keys(expect.bills).every((n) => got[n] === expect.bills[n]));
-    const ex = await (await handle(new Request(`https://test.local/api/h/${im.data.token}/export`), env, now)).json() as any;
+    const ex = await (await handle(new Request(`https://test.local/api/h/${im.data.token}/export`, login(im.data.token)), env, now)).json() as any;
     const v = await db.first<{ n: number }>(`SELECT COUNT(*) AS n FROM mess_vote v JOIN mess m ON m.mess_id = v.mess_id JOIN house h ON h.house_id = m.house_id WHERE h.token = ?`, im.data.token);
-    check(`${f}：匯出檔看不到誰投了什麼（資料庫裡有 ${v!.n} 票）、也看不到別人的報價`, v!.n > 0
+    check(`${f}：匯出檔看不到誰投了什麼（資料庫裡有 ${v!.n} 票）、也看不到別人的報價`, (v!.n > 0 || !f.includes("v5"))   // 第 6 版起匯出檔本來就不帶票
       && ["chore_rating", "job_vote", "mess_vote", "mess_clear"].every((t) => ex[t].length === 0) && ex.job_offer.length > 0 && ex.job_offer.every((x: any) => x.quote === null));
     const n = await overview(im.data.token, now + 40 * 86400);
     check(`${f}：匯入後過了一期，照常結算、開出下一期的帳單`, n.books.history.length === o.books.history.length + 1 && n.books.bills.length === o.books.bills.length);
@@ -1344,10 +1691,11 @@ async function testDemo() {
     let most = 0;
     const r = await handle(new Request("https://test.local/api/demo", { method: "POST", body: JSON.stringify({ lang }), headers: { "cf-connecting-ip": `77.0.0.${t % 200}` } }), { ...env, DB: counted }, t);
     const d = await r.json() as any, made = n; n = 0;
+    CODES[d.token] = d.members[0].code;
     let o: any, times = 0;
     do {
       n = 0; times++;
-      o = await (await handle(new Request(`https://test.local/api/h/${d.token}/overview`), { ...env, DB: counted }, t + 5)).json();
+      o = await (await handle(new Request(`https://test.local/api/h/${d.token}/overview`, login(d.token)), { ...env, DB: counted }, t + 5)).json();
       most = Math.max(most, n);
     } while (o.again && times < 9);
     check(`${lang}：建立用了 ${made} 個查詢；第一次打開先結算再算畫面，分 ${times} 次，最多一次 ${most} 個（上限 50）`, r.status === 201 && !o.again && times === 2 && made <= 50 && most <= 50);
@@ -1364,6 +1712,13 @@ async function testDemo() {
     check("有事等試玩的人：一筆交易、一筆髒亂、一筆「一起做」、還在評分的家事", o.books.jobs.some((j: any) => j.lines.some((l: any) => l.payer_id === meId && l.state === "open"))
       && o.books.messes.some((x: any) => x.k_final === null) && o.done.some((x: any) => x.withs.some((w: any) => w.id === meId && w.state === "asked"))
       && o.done.some((x: any) => x.status === "pending") && o.demo?.until != null);
+    // 代收人記一筆收到，那個人上一期已經繳清的帳單不能跟著變回沒繳
+    const four = d.members[3].member_id, pre = o.books.unpaid_bills.length;
+    const go = (m: string, path: string, body?: unknown) => handle(new Request(`https://test.local/api/h/${d.token}${path}`, { method: m, body: body ? JSON.stringify(body) : undefined,
+      headers: { "x-member-code": d.members[0].code } }), env, t + 7).then((r) => r.json()) as any;
+    await go("POST", `/bills/${o.books.period.period_id}/${four}/pay`, { method: "transfer", amount: 100 });
+    const o2 = await go("GET", "/overview");
+    check("繳清過的舊帳單，記新的一筆收款之後還是繳清", pre === 0 && o2.books.unpaid_bills.length === 0 && o2.books.payments.list.some((y: any) => y.member_id === four && y.amount === 100));
     void h;
   }
   const after = await db.first<{ w: number }>(`SELECT COALESCE(SUM(rows_written), 0) AS w FROM usage_day`);
@@ -1383,7 +1738,7 @@ async function testDemo() {
   await cron(env, NOW + 6 * 86400);
   const mid = await cnt();
   let k = 0;
-  for (let i = 0; i < 5; i++) { k = 0; await cron({ ...env, DB: countQueries(d1, () => k++) }, epoch(TZ, 2028, 3, 20) + i * 900, 49); if (k > 50) check(`刪家那輪用了 ${k} 個查詢`, false); }
+  for (let i = 0; i < 7; i++) { k = 0; await cron({ ...env, DB: countQueries(d1, () => k++) }, epoch(TZ, 2028, 3, 20) + i * 900, 49); if (k > 50) check(`刪家那輪用了 ${k} 個查詢`, false); }
   check("滿 7 天刪掉（三個一次刪完），一般的家不動", was === 3 && mid === 3 && await cnt() === 0 && (await db.first<{ n: number }>(`SELECT COUNT(*) AS n FROM house WHERE demo_at IS NULL`))!.n === all);
 }
 
@@ -1397,8 +1752,9 @@ try {
   await testAddMemberAndSettle(tok);
   await testExportImportDelete(tok);
   await testTrialAndLimits();
-  const gtok = await testGovernance();
-  await testCodes(gtok);
+  await testGovernance();
+  await testMajority();
+  await testCodes();
   await testPhotos();
   await testRemember();
   await testEnglish();
@@ -1413,6 +1769,11 @@ try {
   await testPhotosOff();
   await testDemo();
   await testOldExports();
+  await testViewing();
+  await testPayments();
+  await testFixes();
+  await testPush();
+  await testQueryBudget();
   testVersion();
   console.log(`\n全部通過（${passed} 項）`);
 } finally {

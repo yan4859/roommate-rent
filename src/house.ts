@@ -9,6 +9,9 @@ import * as B from "./books.ts";
 import * as M from "./mess.ts";
 import * as J from "./jobs.ts";
 import * as T from "./trade.ts";
+import * as Y from "./pay.ts";
+import * as N from "./notice.ts";
+import * as W from "./push.ts";
 import { finalSheets } from "./final.ts";
 import { addDays, addMonths, dayOf, isDay, isMonth, monthOf, monthStart, stamp, validTz } from "./time.ts";
 
@@ -51,7 +54,10 @@ export async function houseByToken(db: Db, token: string): Promise<House> {
   // 手打的家的代碼：不分大小寫、容易看錯的字自動換（舊的家用的是 22 字、分大小寫的連結，只認原字串）
   const n = normalizeCode(token);
   if (!h && n !== token && isCode(n, 16)) h = await db.first<House>(`SELECT * FROM house WHERE token = ? AND deleting = 0`, n);
-  if (!h) fail(40400, "找不到這個家（連結可能打錯了，或試用站已經刪掉太久沒人用的家）", 404);
+  if (!h) {   // 換過的舊連結：登入過的手機照常用
+    h = await db.first<House>(`SELECT h.*, l.token AS via FROM house_link l JOIN house h ON h.house_id = l.house_id WHERE l.token IN (?, ?) AND h.deleting = 0`, token, n);
+    if (!h) fail(40400, "找不到這個家（連結可能打錯了，或試用站已經刪掉太久沒人用的家）", 404);
+  }
   return h!;
 }
 
@@ -84,11 +90,13 @@ export async function createHouse(db: Db, body: any, now: number) {
     ping: r?.ping == null || r.ping === "" ? 4 : num(r.ping, 0.1, 1000, "房間坪數"),
     rent: num(r?.rent, 0, 10_000_000, `第 ${i + 1} 間房的租金`, true),
     mine: r?.mine === true,
+    outside: r?.outside == null || r.outside === "" ? null : num(r.outside, 0, 10_000_000, "他每月付的錢", true),   // 住的人不加入，每月自己付多少
   }));
+  if (rs.some((r: any) => r.mine && r.outside != null)) fail(50842, "這間住著已經加入的室友，不能標成不加入");
   if (rs.filter((r: any) => r.mine).length !== 1) fail(50045, "要選一間你自己住的房間");
   if (new Set(rs.map((r: any) => r.name)).size !== rs.length) fail(50027, "房間名稱不能重複");
   // 房間全部住滿時的租金加起來也不能超過總租金（不然之後有人住進空房就會超過）
-  const priv = rs.reduce((a: number, r: any) => a + r.rent, 0);
+  const priv = rs.reduce((a: number, r: any) => a + (r.outside ?? r.rent), 0);
   if (priv > total) fail(50008, "房間租金加起來超過總租金");
   const commons = (Array.isArray(body?.commons) ? body.commons : []).map((c: any) => ({
     name: str(c?.name, 30, "公共空間名稱"), ping: c?.ping == null || c.ping === "" ? 1 : num(c.ping, 0.1, 1000, "公共空間坪數"),
@@ -115,10 +123,10 @@ export async function createHouse(db: Db, body: any, now: number) {
              VALUES (${hid}, ?, ?, ?, 30, 0, 0.1, ?)`, today, total, pd, now),
     db.prep(`INSERT INTO member (house_id, name, move_in, code_hash) VALUES (${hid}, ?, ?, ?)`, me, today, await hashCode(code)),
     db.prep(`UPDATE house SET owner_id = ${mid}, collector_id = ${mid} WHERE token = ?`, me, me, token),
-    db.prep(`INSERT INTO space (house_id, name, kind, ping, owner_id, private_rent)
-             SELECT ${hid}, ${v("name")}, 'private', ${v("ping")}, CASE WHEN ${v("name")} = ? THEN ${mid} END, ${v("rent")}
+    db.prep(`INSERT INTO space (house_id, name, kind, ping, owner_id, private_rent, outside)
+             SELECT ${hid}, ${v("name")}, 'private', ${v("ping")}, CASE WHEN ${v("name")} = ? THEN ${mid} END, ${v("rent")}, ${v("outside")}
              FROM json_each(?)`, mine.name, me, JSON.stringify(rs)),
-    db.prep(`INSERT INTO space_rev (space_id, from_day, private_rent) SELECT space_id, ?, private_rent FROM space WHERE house_id = ${hid} AND kind = 'private'`, today),
+    db.prep(`INSERT INTO space_rev (space_id, from_day, private_rent, outside) SELECT space_id, ?, private_rent, outside FROM space WHERE house_id = ${hid} AND kind = 'private'`, today),
     db.prep(`INSERT INTO tenancy (member_id, space_id, from_day) SELECT owner_id, space_id, ? FROM space WHERE house_id = ${hid} AND owner_id IS NOT NULL`, today),
     db.prep(`INSERT INTO space (house_id, name, kind, ping) SELECT ${hid}, ${v("name")}, 'common', ${v("ping")} FROM json_each(?)`,
       JSON.stringify(commons)),
@@ -134,9 +142,50 @@ export async function createHouse(db: Db, body: any, now: number) {
   return { token, code, member_id: m!.member_id };
 }
 
+// ---------------------------------------------------------------- 還沒住進來的人、搬走的人看到的
+
+/** 只有連結：家的名字、有幾個人。剛匯入、還沒有人領過代碼的家，要讓人選自己是誰 */
+export async function door(db: Db, h: House, now: number) {
+  const m = await db.all<{ member_id: number; name: string; c: number }>(`SELECT member_id, name, code_hash IS NOT NULL AS c FROM member
+    WHERE house_id = ? AND (move_out IS NULL OR move_out > ?) ORDER BY member_id`, h.house_id, dayOf(h.tz, now));
+  return { view: "none", house: { name: h.name, token: h.token, people: m.length }, unclaimed: m.some((x) => x.c) ? [] : m.map(({ member_id, name }) => ({ member_id, name })) };
+}
+
+/** 受邀的人：租金、房間、家事、設定。沒有帳單、照片、誰哪天不在家，也沒有誰住哪間 */
+export async function rules(db: Db, h: House, now: number, rows: B.PeriodRow[]) {
+  const today = dayOf(h.tz, now), snap = await B.snapshot(db, h as B.HouseRow, now, rows), rev = B.revAt(snap.ld.revs, today);
+  const rooms = await db.all<Record<string, any>>(`SELECT s.space_id, s.name, s.private_rent, s.owner_id IS NOT NULL AS taken, s.outside,
+      (SELECT MAX(COALESCE(t.to_day, m.move_out)) FROM tenancy t JOIN member m ON m.member_id = t.member_id WHERE t.space_id = s.space_id) AS free_from
+    FROM space s WHERE s.house_id = ? AND s.kind = 'private' ORDER BY s.space_id`, h.house_id);
+  const chores = await db.all(`SELECT name, kind, interval_days, full_points FROM chore_type WHERE house_id = ? AND (active_to IS NULL OR active_to > ?) ORDER BY kind, chore_type_id`, h.house_id, now);
+  const people = await db.all<{ member_id: number; name: string; c: number }>(`SELECT member_id, name, code_hash IS NOT NULL AS c FROM member WHERE house_id = ? AND (move_out IS NULL OR move_out > ?)`, h.house_id, today);
+  return {
+    view: "guest", now: stamp(h.tz, now), today, rooms, chores, unclaimed: people.filter((x) => !x.c).map(({ member_id, name }) => ({ member_id, name })),
+    house: { name: h.name, token: h.token, people: people.length, total_rent: rev.total_rent, tz: h.tz, period_day: rev.period_day, notice_days: rev.notice_days, floor_ratio: rev.floor_ratio,
+      usage_enabled: rev.usage_enabled, settings_rev: (h as any).settings_rev, ledger_from: (h as any).ledger_from,
+      join_from: rows.filter((r) => r.settled_at != null).at(-1)?.end_day ?? (h as any).ledger_from, price: snap.today.price, private_price: J.priceOn(h as B.HouseRow, rev.private_price, now) },
+  };
+}
+
+/** 搬走的人：從總覽裡只留他自己的結算單、帳單和付款 */
+export function leaver(o: Awaited<ReturnType<typeof overview>>, id: number) {
+  const B = o.books, mine = <T extends { member_id: number }>(xs: T[]) => xs.filter((x) => x.member_id === id), c = o.members.find((m) => m.member_id === B.collector_id);
+  return { view: "former", now: o.now, today: o.today, house: { name: o.house.name, token: o.house.token, tz: o.house.tz }, collector: c ? { member_id: c.member_id, name: c.name } : null,
+    me: mine(o.members as any).map((m: any) => ({ member_id: m.member_id, name: m.name, move_out: m.move_out }))[0],
+    finals: mine(B.finals), bills: mine(B.bills as any), unpaid_bills: mine(B.unpaid_bills as any), payments: mine(B.payments.list) };
+}
+
+/** 解散後還有沒有沒結清的 */
+export async function stillOpen(db: Db, h: House, now: number) {
+  const rows = await B.periodRows(db, h as B.HouseRow), last = rows.at(-1);
+  if (last && (last.start_day < (h as any).dissolve_on || await B.loose(db, h as B.HouseRow))) return true;
+  void now;
+  return !await Y.allSettled(db, h as B.HouseRow);
+}
+
 // ---------------------------------------------------------------- 總覽
 
-export async function overview(db: Db, h: House, now: number, env: { TRIAL_DAYS?: string } & P.PhotoEnv, known?: B.PeriodRow[]) {
+export async function overview(db: Db, h: House, now: number, env: { TRIAL_DAYS?: string } & P.PhotoEnv, known?: B.PeriodRow[], meId = 0) {
   const tz = h.tz;
   await finalizeDue(db, h, now);   // 評分期過了的先定分、公布
   const periods = await B.ensure(db, h as B.HouseRow, now, 3, known);   // 一期結束了就結算、開下一期的帳單
@@ -170,7 +219,7 @@ export async function overview(db: Db, h: House, now: number, env: { TRIAL_DAYS?
      WHERE s.house_id = ? ORDER BY s.kind DESC, s.space_id`, h.house_id);
   // 公共租金 = 總租金 − 現在住著的人的房間租金（空房的租金併進公共）
   const privateSum = spaces.filter((s) => s.kind === "private" && s.owner_id &&
-    members.find((m) => m.member_id === s.owner_id && !m.move_out)).reduce((a, s) => a + s.private_rent, 0);
+    members.find((m) => m.member_id === s.owner_id && !m.move_out)).reduce((a, s) => a + s.private_rent, 0) + spaces.reduce((a, s) => a + (s.outside ?? 0), 0);
 
   // 每件家事現在累積了多少分（從上次完成、家事啟用、入住月份三者最晚的那個開始算）
   const chores = await db.all<Record<string, any>>(
@@ -186,8 +235,7 @@ export async function overview(db: Db, h: House, now: number, env: { TRIAL_DAYS?
   await J.due(db, h as B.HouseRow, now);   // 到期的交易先成立
   // 髒亂（投票時間到了的順便出結果）：這期到目前為止的試算（回報那天的每分價），還沒人收的錢在基金裡
   const messRows = await M.list(db, h as B.HouseRow, now);
-  const messPrice = (d: string) => M.priceBack((x) => snap.led.days.get(x)?.price, d, snap.ld.first);
-  const messLive = M.live(messRows, tz, messPrice);
+  const messLive = M.live(messRows, tz, snap.priceFor);
   const hist = await J.history(db, h as B.HouseRow);
   for (const c of chores) {
     c.sharers = c.sharer_list ? String(c.sharer_list).split(",").map(Number) : [];
@@ -204,7 +252,8 @@ export async function overview(db: Db, h: House, now: number, env: { TRIAL_DAYS?
     } else {
       const base = Math.max(c.active_from, st, c.last_done_at ?? 0);
       c.points_per_day = c.full_points / c.interval_days;
-      c.accrued_points = snap.accrued.get(c.chore_type_id) ?? 0;   // 照天算、扣掉已經被拿走的（打折留下的也算在內）
+      c.accrued_money = Math.round(snap.accrued.get(c.chore_type_id)?.money ?? 0);   // 現在做大約拿多少錢
+      c.accrued_points = snap.accrued.get(c.chore_type_id)?.pts ?? 0;   // 照天算、扣掉已經被拿走的（打折留下的也算在內）
       c.accrue_from = ts(base);
     }
     c.last_done_by_name = members.find((m) => m.member_id === c.last_done_by)?.name ?? null;
@@ -218,7 +267,7 @@ export async function overview(db: Db, h: House, now: number, env: { TRIAL_DAYS?
   // 評分是匿名的：評分期中什麼都不給（連有幾個人評過都不給，免得從時間猜出是誰）；
   // 公布後只給中位數、評分人數和留言，不給誰評了幾分
   const done = await db.all<Record<string, any>>(
-    `SELECT d.done_id, d.chore_type_id, c.name AS chore, c.kind, d.member_id, m.name AS member, d.done_at, d.points,
+    `SELECT d.done_id, d.chore_type_id, c.name AS chore, c.kind, d.member_id, m.name AS member, d.done_at, d.recorded_at, d.points,
             COALESCE(d.raw_points, d.points) AS raw_points, d.qty, d.factor,
             d.is_outsourced, d.status, d.note,
             (SELECT group_concat(f.member_id) FROM chore_done_for f WHERE f.done_id = d.done_id) AS for_list,
@@ -233,7 +282,7 @@ export async function overview(db: Db, h: House, now: number, env: { TRIAL_DAYS?
      FROM chore_done d JOIN chore_type c ON c.chore_type_id = d.chore_type_id JOIN member m ON m.member_id = d.member_id
      WHERE c.house_id = ? ORDER BY d.done_at DESC, d.done_id DESC LIMIT 60`, h.house_id);
   for (const d of done) {
-    d.rate_until = d.status === "pending" ? ts(d.done_at + RATE_WINDOW) : null;
+    d.rate_until = d.status === "pending" ? ts((d.recorded_at ?? d.done_at) + RATE_WINDOW) : null;
     d.done_at = ts(d.done_at);
     d.for = d.for_list ? String(d.for_list).split(",").map(Number) : [];
     d.photos = d.photo_list ? String(d.photo_list).split(",").map(Number) : [];
@@ -241,16 +290,26 @@ export async function overview(db: Db, h: House, now: number, env: { TRIAL_DAYS?
     d.comments = d.comments ? JSON.parse(d.comments) : [];
     // 週期型的分數以每天的帳為準；登記當下存的是舊算法（照秒算），不給畫面用，免得同一筆出現兩個數字
     if (d.kind === "periodic" && snap.recPoints.has(d.done_id)) d.points = d.raw_points = snap.recPoints.get(d.done_id);
-    delete d.for_list; delete d.photo_list;
+    delete d.recorded_at; delete d.for_list; delete d.photo_list;
   }
 
   // 設定的每一版（從哪天起）：使用量計價、保底、通知期、每期起始日、總租金
   const settings = await db.all<Record<string, any>>(
     `SELECT from_day, total_rent, period_day, notice_days, usage_enabled, floor_ratio, changed_at FROM house_rev WHERE house_id = ? ORDER BY from_day DESC`, h.house_id);
   for (const s of settings) s.changed_at = ts(s.changed_at);
-  const cur = await settingOn(db, h, today);
-  const settlements = await db.all<Record<string, any>>(
-    `SELECT settlement_id, period_month, settled_at FROM settlement WHERE house_id = ? ORDER BY period_month DESC`, h.house_id);
+  const cur = settings.find((s) => s.from_day <= today) ?? await settingOn(db, h, today);
+  // 這幾樣都很小，併成一句查：打開一次網頁最多只能用 50 個查詢（D1 免費方案）
+  const hr = (await db.first<{ collector_id: number | null; collector_next: number | null; fund_with: number | null; ledger_from: string | null; dissolve_on: string | null; owner_id: number | null; settings_rev: number;
+    settlements: string; guest_rules: string; views: string; vapid: string | null }>(
+    `SELECT collector_id, collector_next, fund_with, ledger_from, dissolve_on, owner_id, settings_rev,
+       (SELECT json_group_array(json_object('settlement_id', s.settlement_id, 'period_month', s.period_month, 'settled_at', s.settled_at)) FROM (SELECT * FROM settlement WHERE house_id = h.house_id ORDER BY period_month DESC) s) AS settlements,
+       (SELECT json_group_array(json_object('host_id', r.host_id, 'weekday', r.weekday, 'count', r.count)) FROM guest_rule r JOIN member m ON m.member_id = r.host_id WHERE m.house_id = h.house_id AND r.to_day IS NULL) AS guest_rules,
+       (SELECT json_group_array(json_object('grant_id', v.grant_id, 'name', v.name, 'by_id', v.by_id, 'created_at', v.created_at, 'expires_at', v.expires_at))
+          FROM (SELECT * FROM view_grant WHERE house_id = h.house_id AND denied_at IS NULL AND COALESCE(expires_at, created_at + 604800) > ? ORDER BY grant_id DESC) v) AS views,
+       (SELECT value FROM app_secret WHERE name = 'vapid') AS vapid
+     FROM house h WHERE house_id = ?`, now, h.house_id))!;
+  const settlements = JSON.parse(hr.settlements) as Record<string, any>[], guestRules = JSON.parse(hr.guest_rules);
+  const views = (JSON.parse(hr.views) as Record<string, any>[]).map((x) => ({ ...x, created_at: ts(x.created_at), expires_at: ts(x.expires_at) }));
   for (const s of settlements) { s.period_month += "-01"; s.settled_at = ts(s.settled_at); }
   const unpaid = await db.all<Record<string, any>>(
     `SELECT s.period_month, t.transfer_id, t.amount, t.from_member, f.name AS from_name, t.to_member, r.name AS to_name
@@ -266,26 +325,24 @@ export async function overview(db: Db, h: House, now: number, env: { TRIAL_DAYS?
     h.house_id, ms, me);
   const secs = await commonSeconds(db, h, ms, Math.min(now, me));
   const trialDays = Number(env.TRIAL_DAYS || 0);
-  const hr = await db.first<{ collector_id: number | null; collector_next: number | null; ledger_from: string | null; dissolve_on: string | null }>(
-    `SELECT collector_id, collector_next, ledger_from, dissolve_on FROM house WHERE house_id = ?`, h.house_id);
   const rev = B.revAt(snap.ld.revs, today);
   const absences = await db.all(`SELECT a.member_id, a.day, a.kind FROM absence a JOIN member m ON m.member_id = a.member_id
     WHERE m.house_id = ? AND a.day >= ? ORDER BY a.day`, h.house_id, snap.period?.start ?? today);
   const guests = await db.all(`SELECT g.guest_id, g.host_id, g.day, g.count, g.registered_by, g.denied_at IS NOT NULL AS denied
     FROM guest g JOIN member m ON m.member_id = g.host_id WHERE m.house_id = ? AND g.day >= ? ORDER BY g.day`, h.house_id, snap.period?.start ?? today);
-  const guestRules = await db.all(`SELECT r.host_id, r.weekday, r.count FROM guest_rule r JOIN member m ON m.member_id = r.host_id
-    WHERE m.house_id = ? AND r.to_day IS NULL`, h.house_id);
   const r2 = (x: number) => Math.round(x * 100) / 100;
   const jobRows = await J.overview(db, h as B.HouseRow, null, now);
+  const payments = await Y.overview(db, h as B.HouseRow, [...new Set([...snap.bills, ...snap.unpaid].map((b) => b.period_id as number))]);
+  for (const x of payments.list as any[]) for (const k of ["claimed_at", "confirmed_at", "voided_at", "created_at"]) x[k] = ts(x[k]);
   const books = {
     // 搬走的人的最後結算單
-    finals: finalSheets(snap, members as any, jobRows, messRows, messLive.net,
-      (d) => J.priceOn(h as B.HouseRow, B.revAt(snap.ld.revs, d)?.private_price, now)),
-    period: snap.period, fund: snap.fund + messLive.fund, collector_id: hr!.collector_id, collector_next: hr!.collector_next,
-    ledger_from: hr!.ledger_from, dissolve_on: hr!.dissolve_on,
+    finals: finalSheets(snap, (hr.dissolve_on ? members.map((m) => ({ ...m, move_out: m.move_out && m.move_out < hr.dissolve_on! ? m.move_out : hr.dissolve_on })) : members) as any, jobRows, messRows, messLive.net,
+      (d) => J.priceOn(h as B.HouseRow, B.revAt(snap.ld.revs, d)?.private_price, now), !!hr.dissolve_on && await B.loose(db, h as B.HouseRow)),
+    period: snap.period, fund: snap.fund + messLive.fund, collector_id: hr.collector_id, collector_next: hr.collector_next, fund_with: hr.fund_with,
+    ledger_from: hr.ledger_from, dissolve_on: hr.dissolve_on, dissolve_auto: !!(h as any).dissolve_auto,
     price_today: snap.today.price, public_rent_today: r2(snap.today.public_rent), produced_today: snap.today.produced,
     head_today: snap.today.head,
-    period_public_rent: Math.round(snap.today.period_rent), period_points: r2(snap.today.period_points),
+    period_due: snap.today.due, period_public_rent: Math.round(snap.today.period_rent), period_points: r2(snap.today.period_points),
     bills: snap.bills, unpaid_bills: snap.unpaid,
     live: [...new Set([...Object.keys(snap.live).map(Number), ...messLive.net.keys()])].map((id) => {
       const x = snap.live[id] ?? { owe: 0, done: 0, owe_points: 0, done_points: 0 };
@@ -296,7 +353,7 @@ export async function overview(db: Db, h: House, now: number, env: { TRIAL_DAYS?
     // 有話要說：搬走前、搬走後 30 天內看得到
     leave_notes: members.filter((m) => m.move_out && m.move_out > addDays(today, -30))
       .flatMap((m) => (JSON.parse(m.notes || "[]") as any[]).map((n) => ({ ...n, member_id: m.member_id, at: ts(n.at) }))),
-    history: snap.history,
+    payments, history: snap.history,
     absences, guests, guest_rules: guestRules,
     // 第二層：私人每分價（適應期 = 還沒有建議價；建議價 fix_at 前可以提別的價）和交易
     price: { adapting: J.adapting(h as B.HouseRow), today: J.priceOn(h as B.HouseRow, rev.private_price, now),
@@ -306,10 +363,9 @@ export async function overview(db: Db, h: House, now: number, env: { TRIAL_DAYS?
       offers: j.offers.map((o: any) => ({ ...o, at: ts(o.at) })) })),
   };
   for (const m of members) delete m.notes;   // 已經整理到 books.leave_notes
-  const gov = await db.first<{ owner_id: number | null; settings_rev: number }>(
-    `SELECT owner_id, settings_rev FROM house WHERE house_id = ?`, h.house_id);
   const act = members.filter((m) => m.active) as { member_id: number }[];
-  const proposals = await listProposals(db, h, act, ts);
+  const proposals = await listProposals(db, h, act, ts, now);
+  const notices = (await N.recent(db, h.house_id, meId, now)).map((x) => ({ ...x, data: JSON.parse(x.data), at: ts(x.at) }));
   const photos = await P.list(db, h, (t) => ts(t));
   const each = P.perPerson(env);
 
@@ -317,11 +373,11 @@ export async function overview(db: Db, h: House, now: number, env: { TRIAL_DAYS?
     house: {
       house_id: h.house_id, token: h.token, name: h.name, total_rent: h.total_rent, start_month: h.start_month + "-01",
       tz, private_sum: privateSum, public_rent: h.total_rent - privateSum, created_at: ts(h.created_at),
-      owner_id: gov!.owner_id, settings_rev: gov!.settings_rev,
+      owner_id: hr.owner_id, settings_rev: hr.settings_rev,
       period_day: rev.period_day, notice_days: rev.notice_days, total_rent_now: rev.total_rent,
     },
     books,
-    proposals,
+    proposals, notices, views, push_key: await W.publicKey(db, hr.vapid),
     photos, photo_quota: { per_person: each, people: act.length, limit: each * act.length, used: photos.length },
     photos_on: P.photosOn(env),
     trial: trialDays > 0 ? { days: trialDays } : null,
@@ -379,10 +435,11 @@ const TABLES: { t: string; where: (hid: number) => string; id?: string }[] = [
   { t: "mess_causer", where: (h) => `mess_id IN (SELECT mess_id FROM mess WHERE house_id = ${h})` },
   { t: "mess_vote", where: (h) => `mess_id IN (SELECT mess_id FROM mess WHERE house_id = ${h})` },
   { t: "mess_clear", where: (h) => `mess_id IN (SELECT mess_id FROM mess WHERE house_id = ${h})` },
+  { t: "payment", where: (h) => `house_id = ${h}`, id: "payment_id" },   // 0009
   { t: "leave_note", where: (h) => `member_id IN ${memberOf(h)}`, id: "note_id" },
 ];
 
-export const EXPORT_VERSION = 5;   // 5：一起做的人、看到的時間
+export const EXPORT_VERSION = 6;   // 5：一起做的人、看到的時間；6：付款紀錄、不加入的人、照舊的租金
 
 // 匿名的東西不放進匯出檔：拿到連結的人都能匯出，放進去就看得到誰評了幾分、投了什麼。
 // 已經有結果的不受影響（結果另外存）；還沒結束的，匯入後重新評、重新投。
@@ -401,6 +458,7 @@ export async function exportHouse(db: Db, h: House, now: number) {
     const rows = ANONYMOUS.has(t) ? [] : await db.all(`SELECT * FROM ${t} WHERE ${where(h.house_id)}`);
     if (t === "job_offer") for (const r of rows as any[]) r.quote = null;            // 適應期的報價只有本人看得到
     if (t === "presence_daily") for (const r of rows as any[]) delete r.common_sec;   // 計算欄位，匯入時自動算
+    if (t === "period") for (const r of rows as any[]) delete r.carry;               // 接著算用的，裡面是這裡的編號；匯入後重算
     if (t === "member") for (const r of rows as any[]) delete r.code_hash;            // 代碼不跟著匯出檔走
     out[t] = rows;
   }
@@ -411,8 +469,8 @@ export async function exportHouse(db: Db, h: House, now: number) {
 // 第三格：舊版匯出檔沒有這個欄位時用的預設值（SQL）
 const COLS: Record<string, [string, string?, string?][]> = {
   member: [["member_id", "member"], ["house_id", "house"], ["name"], ["move_in"], ["move_out"], ["notice_day"], ["notice_end"],
-    ["lost", undefined, "0"]],   // hold_room 參照 space，space 又參照 member：最後另外補
-  space: [["space_id", "space"], ["house_id", "house"], ["name"], ["kind"], ["ping"], ["owner_id", "member"], ["private_rent"]],
+    ["lost", undefined, "0"], ["fixed_rent"], ["fixed_from"]],   // hold_room 參照 space，space 又參照 member：最後另外補
+  space: [["space_id", "space"], ["house_id", "house"], ["name"], ["kind"], ["ping"], ["owner_id", "member"], ["private_rent"], ["outside"]],
   house_setting: [["house_id", "house"], ["effective_month"], ["usage_enabled"], ["floor_ratio"], ["changed_at"]],
   treat_item: [["treat_id", "treat_item"], ["house_id", "house"], ["name"], ["unit"], ["price"]],
   chore_type: [["chore_type_id", "chore_type"], ["house_id", "house"], ["name"], ["interval_days"], ["full_points"], ["active_from"], ["active_to"],
@@ -435,7 +493,7 @@ const COLS: Record<string, [string, string?, string?][]> = {
     ["amount"], ["method"], ["note"], ["marked_by", "member"], ["paid_at"]],
   house_rev: [["house_id", "house"], ["from_day"], ["total_rent"], ["period_day"], ["notice_days"], ["usage_enabled"], ["floor_ratio"], ["changed_at"],
     ["private_price"]],
-  space_rev: [["space_id", "space"], ["from_day"], ["private_rent"]],
+  space_rev: [["space_id", "space"], ["from_day"], ["private_rent"], ["outside"]],
   tenancy: [["member_id", "member"], ["space_id", "space"], ["from_day"], ["to_day"]],
   absence: [["member_id", "member"], ["day"], ["kind"], ["created_at"]],
   guest: [["guest_id", "guest"], ["host_id", "member"], ["day"], ["count"], ["registered_by", "member"], ["denied_at"], ["created_at"]],
@@ -447,7 +505,7 @@ const COLS: Record<string, [string, string?, string?][]> = {
   job: [["job_id", "job"], ["house_id", "house"], ["doer_id", "member"], ["chore_type_id", "chore_type"], ["done_id", "chore_done"], ["title"],
     ["day"], ["done_at"], ["minutes"], ["difficulty"], ["reluctance"], ["points"], ["usual_points"], ["note"], ["created_at"], ["withdrawn_at"]],
   job_line: [["job_id", "job"], ["payer_id", "member"], ["share"], ["state"], ["deadline"], ["final_points"], ["how"], ["decided_at"],
-    ["settled_in", "period"], ["money"], ["wait_id", "member"], ["seen_at"]],
+    ["settled_in", "period"], ["money"], ["wait_id", "member"], ["seen_at"], ["ask_over"]],
   job_offer: [["offer_id", "job_offer"], ["job_id", "job"], ["payer_id", "member"], ["by_id", "member"], ["side"], ["minutes"], ["difficulty"],
     ["reluctance"], ["points"], ["quote"], ["at"]],
   job_vote: [["job_id", "job"], ["payer_id", "member"], ["voter_id", "member"], ["side"], ["at"]],
@@ -457,6 +515,8 @@ const COLS: Record<string, [string, string?, string?][]> = {
   mess_causer: [["mess_id", "mess"], ["member_id", "member"], ["disputed_at"], ["removed"], ["seen_at"]],
   mess_vote: [["mess_id", "mess"], ["voter_id", "member"], ["k"], ["at"]],
   mess_clear: [["mess_id", "mess"], ["causer_id", "member"], ["voter_id", "member"], ["agree"], ["at"]],
+  payment: [["payment_id", "payment"], ["house_id", "house"], ["period_id", "period"], ["member_id", "member"], ["kind"], ["amount"], ["method"], ["claimed_at"], ["claimed_by", "member"],
+    ["confirmed_at"], ["confirmed_by", "member"], ["voided_at"], ["voided_by", "member"], ["created_at"]],
   leave_note: [["note_id", "leave_note"], ["member_id", "member"], ["by_id", "member"], ["body"], ["at"]],
 };
 // 匯入的順序：被參照的表先放
@@ -464,7 +524,7 @@ const COLS: Record<string, [string, string?, string?][]> = {
 const IMPORT_ORDER = ["member", "space", "absence", "house_setting", "treat_item", "period", "chore_type", "chore_sharer", "chore_done", "chore_done_for", "chore_done_with",
   "chore_rating", "chore_confirm", "presence_event", "presence_daily", "settlement", "settlement_line", "settlement_transfer",
   "house_rev", "space_rev", "tenancy", "guest", "guest_rule", "chore_rev", "bill_line", "job", "job_line", "job_offer", "job_vote",
-  "mess", "mess_causer", "mess_vote", "mess_clear", "leave_note"];
+  "mess", "mess_causer", "mess_vote", "mess_clear", "payment", "leave_note"];
 const ID_COL: Record<string, string> = Object.fromEntries(TABLES.filter((x) => x.id).map((x) => [x.t, x.id!]));
 
 /** 舊版（4 以前）的檔案，照 0008 的方式補：輪到誰回應、當成已經看到（期限不變）、回報髒亂的人自己那一票 */
@@ -487,18 +547,24 @@ function fillWait(data: any) {
 export async function importHouse(db: Db, data: any, now: number, opt: { codes?: { id: number; hash: string }[]; demo?: boolean } = {}) {
   if (data?.format === "roommate-rent" && Number.isInteger(data?.version) && data.version > EXPORT_VERSION)
     fail(50046, "這個檔案是比較新的版本匯出的，請先把這裡的程式更新到最新版再匯入");
-  if (data?.format !== "roommate-rent" || ![1, 2, 3, 4, 5].includes(data?.version) || !data?.house) fail(50040, "這不是合租帳本匯出的檔案");
+  if (data?.format !== "roommate-rent" || ![1, 2, 3, 4, 5, 6].includes(data?.version) || !data?.house) fail(50040, "這不是合租帳本匯出的檔案");
   const hs = data.house;
   if (!isMonth(hs.start_month) || !validTz(hs.tz ?? "Asia/Taipei") || !(Number.isInteger(Number(hs.total_rent)) && Number(hs.total_rent) > 0))
     fail(50041, "匯出檔裡的家資料不完整");
   // 0003、0005 才有的表：舊匯出檔沒有，當成空的（0005 的設定版本等等匯入後補）
   const LATER = new Set(["chore_sharer", "chore_done_for", "chore_done_with", "chore_rating", "house_rev", "space_rev", "tenancy", "absence", "guest",
     "guest_rule", "chore_rev", "period", "bill_line", "job", "job_line", "job_offer", "job_vote",
-    "mess", "mess_causer", "mess_vote", "mess_clear", "leave_note"]);
+    "mess", "mess_causer", "mess_vote", "mess_clear", "payment", "leave_note"]);
   for (const t of LATER) if (data[t] == null) data[t] = [];
   for (const t of Object.keys(COLS)) if (!Array.isArray(data[t])) fail(50041, `匯出檔少了 ${t}`);
   if ((data.member as any[]).length > 50) fail(50042, "室友人數太多");
   if (data.version < 5) fillWait(data);
+  // 繳清了但沒有付款紀錄的帳單（0009 以前標記的、試玩的家）：補一筆「收到了」。沒補的話，之後記任何一筆付款都會把它改回沒繳
+  const has = new Set((data.payment as any[]).filter((y) => y.kind === "bill" && y.voided_at == null).map((y) => `${y.period_id}:${y.member_id}`));
+  let pid = Math.max(0, ...(data.payment as any[]).map((y) => Number(y.payment_id) || 0));
+  for (const b of data.bill_line as any[]) if (b.paid_at != null && b.total && !has.has(`${b.period_id}:${b.member_id}`))
+    data.payment.push({ payment_id: ++pid, period_id: b.period_id, member_id: b.member_id, kind: "bill", amount: b.total, method: b.paid_method ?? "transfer",
+      claimed_at: b.paid_at, claimed_by: b.marked_by, confirmed_at: b.paid_at, confirmed_by: b.marked_by, created_at: b.paid_at });
 
   // 新編號 = 舊編號 + 這裡目前的最大編號（舊編號都 ≥ 1，所以不會撞到）；萬一同時有別人匯入撞到，整批會失敗、重試
   for (let attempt = 0; attempt < 3; attempt++) {
@@ -564,6 +630,9 @@ export async function importHouse(db: Db, data: any, now: number, opt: { codes?:
   }
   return fail(50043, "匯入失敗，請再試一次");
 }
+
+/** 刪掉整個家：這一刻起誰都打不開；資料由排程在兩小時內清掉（四十幾句，跟投票擠在同一次請求會超過 D1 免費方案的上限） */
+export const markDeleted = (db: Db, hid: number) => db.prep(`UPDATE house SET deleting = 1 WHERE house_id = ?`, hid);
 
 /** 刪掉一個或好幾個家：幾個家都是同樣幾句（D1 一次請求的查詢數有上限） */
 export function deleteStatements(db: Db, hid: number | number[]): D1PreparedStatement[] {

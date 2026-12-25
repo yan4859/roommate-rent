@@ -1,7 +1,7 @@
 // 計算核心的單元測試：用規則裡的例子，不經過資料庫。
 //   node test/ledger.ts
 
-import { Ledger, calcDay, cycleOf, periods, replay, roundAll, type Input, type Member, type Rec } from "../src/ledger.ts";
+import { Ledger, calcDay, cycleOf, periods, roundAll, type Input, type Member, type Rec } from "../src/ledger.ts";
 
 let passed = 0;
 function check(name: string, cond: boolean, detail = "") {
@@ -43,7 +43,7 @@ console.log("一、基本例子：4 人、公共租金 6,000、每天產出 2 �
   const L = new Ledger(inp, "2026-09-01", "2026-11-01");
   check("每分價 = 這期公共租金 6,000 ÷ 這期產出 60 分 = 100", near(L.days.get("2026-09-10")!.price!, 100));
   check("整期一個價：9/1 和 9/30 一樣", L.days.get("2026-09-01")!.price === L.days.get("2026-09-30")!.price);
-  const { claims, left } = replay(L.days, inp.chores, inp.records);
+  const { claims, left } = L.replay();
   const done = new Map<number, number>();
   for (const r of inp.records) done.set(r.member, (done.get(r.member) ?? 0) + L.value(claims.get(r.id)!));
   const owe = L.owe("2026-09-01", "2026-10-01");
@@ -56,7 +56,7 @@ console.log("一、基本例子：4 人、公共租金 6,000、每天產出 2 �
 
   // 下一期 D 去拖地，拿走 9 月累積的 10 分（用 9 月的價）＋ 10/1 的 1 分（用 10 月的價）
   inp.records.push({ id: 4, chore: 1, member: 4, day: "2026-10-01", factor: 1 });
-  const r2 = replay(L.days, inp.chores, inp.records);
+  const r2 = L.replay();
   const oct = L.days.get("2026-10-01")!.price!;
   check(`D 下一期拿到 ${L.value(r2.claims.get(4)!).toFixed(1)} 元 = 1,000 ＋ 10 月一天 ${oct.toFixed(1)}`, near(L.value(r2.claims.get(4)!), 1000 + oct));
   check("10 月有 10 月自己的價：6,000 ÷ 62 分", near(oct, 6000 / 62));
@@ -159,7 +159,7 @@ console.log("五、評分打折、一個人住、停用退還");
     { id: 2, chore: 1, member: 2, day: "2026-09-15", factor: 1 },
   ];
   const L = new Ledger(inp, "2026-09-01", "2026-10-01");
-  const { claims } = replay(L.days, inp.chores, inp.records);
+  const { claims } = L.replay();
   const pts = (id: number) => claims.get(id)!.reduce((a, c) => a + c.pts, 0);
   check(`A 拿 ${pts(1).toFixed(1)} 分；剩下的 3 分留給 B，B 拿 ${pts(2).toFixed(1)}（3 ＋ 5）`, near(pts(1), 7) && near(pts(2), 8));
 
@@ -184,7 +184,7 @@ console.log("五、評分打折、一個人住、停用退還");
   const inp3 = house();
   for (let d = 1; d <= 30; d++) inp3.absent.set(`1|2026-09-${String(d).padStart(2, "0")}`, "away");
   const L3 = new Ledger(inp3, "2026-09-01", "2026-10-01");
-  const { left } = replay(L3.days, inp3.chores, []);
+  const { left } = L3.replay();
   const rf = L3.refund(1, left.get(1)!);
   const ow = L3.owe("2026-09-01", "2026-10-01");
   check(`退 A ${rf.get(1)!.toFixed(1)}、B ${rf.get(2)!.toFixed(1)}：剛好是當初付進去的`, near(rf.get(1)! * 2, ow.get(1)!) && near(rf.get(2)! * 2, ow.get(2)!));

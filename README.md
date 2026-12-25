@@ -70,9 +70,11 @@ If `d1 create` offers to edit your configuration file, answer no. To update late
 
 ## Questions
 
-**Someone lost their login.** A roommate can open the house link, choose "I forgot my code" and ask for a new one. Everyone else has to approve it.
+**Someone lost their login.** A roommate can open the house link, choose "I forgot my code" and ask for a new one. A majority of the others has to agree, then there's a 3-day wait during which the real person can block it.
 
-**Does it work without everyone taking part?** Yes. Anyone who logs nothing simply counts as having done nothing. The page still settles each period on time.
+**Does it work without everyone taking part?** Yes. A roommate can stay out of it: what they pay comes off the total rent, and the rest is shared by those who joined. Someone who joins but logs nothing counts as having done nothing, and each period still settles on time.
+
+**What if someone doesn't pay?** The page shows how much is missing for the landlord. Others can choose to cover it, and they're repaid first when the money arrives.
 
 **What if someone cheats?** Chores are rated anonymously, and logging something for someone lets that person object. Everything is visible to the whole house. It won't stop someone who is determined to lie, so it works best with people who basically trust each other.
 
@@ -83,7 +85,9 @@ If `d1 create` offers to edit your configuration file, answer no. To update late
 ## Limits
 
 - It works out who owes what. It doesn't move money or collect debts.
-- There are no push notifications. Bills and requests show up when someone opens the page. There's a button that copies a reminder you can paste into your group chat.
+- Rent only. Water, power, gas and internet aren't included.
+- It doesn't fit homes where everyone has a separate lease with the landlord.
+- Phone notifications are off until you turn them on, and they need an https address. On an iPhone, add the page to your home screen first. Otherwise, a button copies a reminder you can paste into your group chat.
 - Up to 12 people per home.
 
 ## Privacy
@@ -92,7 +96,7 @@ There are no ads, no analytics and no accounts. Whoever runs the site can see th
 
 ## Contributing
 
-Bug reports and ideas are welcome. **Never paste a house link or a personal code into an issue**: anyone with them can see or change your home's records.
+Bug reports and ideas are welcome. **Never paste a house link or a personal code into an issue**: anyone with a code can see and change your home's records.
 
 ```bash
 npm install

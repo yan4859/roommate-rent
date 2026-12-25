@@ -13,6 +13,8 @@ export const fallbackPrice = (tz: string, totalRent: number, people: number) =>
   tz === "Asia/Taipei" ? TW_PRICE : Math.max(0.5, Math.round((totalRent / Math.max(1, people)) * 0.005 * 2) / 2);
 export const TALK_WINDOW = 48 * 3600;   // 輪到的人看到以後，沒動多久就照最新的成立；投票也是 48 小時
 export const UNSEEN_WINDOW = 7 * 86400;  // 他一直沒打開 App 看到的話，最多等多久
+export const ASK_OVER = 1.5;             // 超過平常幾倍，要付錢的人親自按同意
+export const ADAPT_DAYS = 14;            // 適應期至少幾天
 export const PRICE_WINDOW = 7 * 86400;  // 建議價公布後 7 天定下來
 
 /** 三個拉桿 → 分數：分鐘 ÷ 10 × 難度 × 不想做，取到 0.5、最少 0.5 */
