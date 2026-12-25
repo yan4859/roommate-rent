@@ -1,8 +1,14 @@
 {
   "name": "roommate-rent",
-  "version": "0.1.0",
-  "description": "Split rent fairly by chores",
+  "version": "1.0.0",
+  "description": "Split rent fairly by chores: whoever does more pays less next time.",
+  "license": "MIT",
   "private": true,
+  "homepage": "https://github.com/yan4859/roommate-rent",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/yan4859/roommate-rent.git"
+  },
   "engines": {
     "node": ">=24"
   },
@@ -13,7 +19,36 @@
     "test:year": "node test/year.ts",
     "start": "node selfhost/server.ts",
     "deploy": "wrangler d1 migrations apply DB --remote && wrangler deploy",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "screenshots": "node scripts/screenshots.mjs"
+  },
+  "cloudflare": {
+    "bindings": {
+      "DB": {
+        "description": "Stores your house's data. Keep the default name.／存放你們家的資料，用預設的名字就好。"
+      },
+      "PHOTOS": {
+        "description": "`on` lets roommates upload photos of chores. Leave it `on` for your own home.／`on` 可以上傳家事照片，自己家用維持 `on`。"
+      },
+      "PHOTOS_PER_PERSON": {
+        "description": "Album photos per person. The default is fine.／相簿每人幾張，用預設就好。"
+      },
+      "MAX_PHOTO_MB": {
+        "description": "Total photo storage for the whole site in MB. `0` = no limit.／整站照片總量（MB），`0` = 不限。"
+      },
+      "TRIAL_DAYS": {
+        "description": "Delete houses nobody opens for this many days. `0` = never.／幾天沒人打開就刪掉那個家，`0` = 不刪。"
+      },
+      "MAX_NEW_HOUSES_PER_DAY": {
+        "description": "`0` = no limit.／一天最多開幾個家，`0` = 不限。"
+      },
+      "MAX_HOUSES": {
+        "description": "`0` = no limit.／整站最多幾個家，`0` = 不限。"
+      },
+      "MAX_DEMOS_PER_DAY": {
+        "description": "`0` = no limit.／一天最多開幾個試玩的家，`0` = 不限。"
+      }
+    }
   },
   "devDependencies": {
     "@cloudflare/workers-types": "^5.20261223.1",

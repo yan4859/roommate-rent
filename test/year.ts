@@ -35,7 +35,8 @@ let alarm: string | null = null;
 const realError = console.error;
 console.error = (...a: unknown[]) => { if (String(a[0]).startsWith("對帳")) alarm = String(a[0]); else realError(...a); };
 
-const TZ = "Asia/Taipei";
+// 每個家換一個時區（含日光節約時間、半小時時差、換日線兩邊）
+const TZS = ["Asia/Taipei", "America/New_York", "Europe/Berlin", "Pacific/Auckland", "Asia/Kolkata", "America/Los_Angeles"];
 const MIG = decodeURIComponent(new URL("../migrations/", import.meta.url).pathname);
 
 /** 固定種子的亂數（mulberry32）：同一個種子每次都一樣 */
@@ -48,7 +49,7 @@ function rng(seed: number) {
 type Stat = Record<string, number>;
 
 async function runHouse(seed: number, stat: Stat) {
-  const r = rng(seed);
+  const r = rng(seed), TZ = TZS[seed % TZS.length];
   const local = new LocalD1(":memory:");
   local.migrate(MIG);
   const db = new Db(asD1(local));

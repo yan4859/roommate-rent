@@ -1,0 +1,44 @@
+name: Something isn't working｜回報問題
+description: Report a problem. English or Chinese are both fine.｜中文或英文都可以
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **Don't paste a house link or a personal code here.** Anyone with them can see or change your home's records. Check your screenshots too.
+        **不要貼家的連結或個人代碼**，拿到的人就能看到或改動你們家的紀錄。截圖也請檢查一下。
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened, and what did you expect?｜發生什麼事？你原本以為會怎樣？
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: How can we make it happen again?｜怎麼做會再發生一次？
+      placeholder: "1. …  2. …"
+  - type: dropdown
+    id: where
+    attributes:
+      label: Where are you using it?｜你用的是哪一種？
+      options:
+        - Trial site｜試用站
+        - My own copy on Cloudflare｜自己的 Cloudflare
+        - Raspberry Pi or Linux｜樹莓派或 Linux
+        - My own computer｜自己的電腦
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Version and phone or browser｜版本、手機或瀏覽器
+      description: The version is at the bottom of the home page.｜版本號在首頁最下面
+      placeholder: v1.0.0, iPhone, opened from LINE
+  - type: checkboxes
+    id: safe
+    attributes:
+      label: Before you send｜送出前
+      options:
+        - label: There's no house link or personal code in this report.｜這裡面沒有家的連結和個人代碼
+          required: true

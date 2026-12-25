@@ -1,0 +1,34 @@
+# For copies made by the "Deploy to Cloudflare" button: Actions → Update → Run workflow.
+# Brings in the newest release, keeps your own wrangler.jsonc, and pushes. Cloudflare then deploys it by itself.
+# 給用「Deploy to Cloudflare」按鈕部署的人：Actions → Update → Run workflow，就會換成最新版。
+name: Update
+on:
+  workflow_dispatch:
+permissions:
+  contents: write
+
+jobs:
+  update:
+    if: github.repository != 'yan4859/roommate-rent'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+      - name: Get the newest release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag=$(gh api repos/yan4859/roommate-rent/releases/latest --jq .tag_name)
+          echo "tag=$tag" >> "$GITHUB_ENV"
+          mkdir "$RUNNER_TEMP/new"
+          gh api "repos/yan4859/roommate-rent/tarball/$tag" | tar -xz -C "$RUNNER_TEMP/new" --strip-components=1
+          test -f "$RUNNER_TEMP/new/src/index.ts"
+      - name: Replace the app, keep your settings
+        run: rsync -a --delete --exclude .git --exclude .github --exclude wrangler.jsonc "$RUNNER_TEMP/new/" ./
+      - name: Push
+        run: |
+          git add -A
+          if git diff --cached --quiet; then echo "Already on $tag" >> "$GITHUB_STEP_SUMMARY"; exit 0; fi
+          git -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" commit -m "Update to $tag"
+          git push
+          echo "Updated to $tag. Cloudflare will deploy it in a few minutes." >> "$GITHUB_STEP_SUMMARY"

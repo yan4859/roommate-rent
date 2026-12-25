@@ -311,8 +311,9 @@ export async function cron(env: Env, now = nowSec(), budget = Infinity) {
     },
     async () => {
       if (!room(36)) return;
+      // 每個家的時區不同：等全世界都過了那一天才由排程結算（有人打開網頁的話，照自己的時區當下就結算）
       const ended = await db.first<B.HouseRow>(`SELECT h.* FROM house h JOIN period p ON p.house_id = h.house_id
-        WHERE h.deleting = 0 AND p.settled_at IS NULL AND p.end_day <= date(?, 'unixepoch', '+8 hours') LIMIT 1`, now);
+        WHERE h.deleting = 0 AND p.settled_at IS NULL AND p.end_day <= date(?, 'unixepoch', '-12 hours') LIMIT 1`, now);
       if (!ended) return;
       await R.finalizeDue(db, ended, now);   // 過了評分期的先定分，才併得進這次
       await B.ensure(db, ended, now, 1);

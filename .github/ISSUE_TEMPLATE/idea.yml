@@ -1,0 +1,15 @@
+name: Idea or question about the rules｜想法、對算法的疑問
+description: Something you'd like to see, or a case where the result feels unfair.｜想要的功能，或覺得哪種情況算得不公平
+labels: [idea]
+body:
+  - type: textarea
+    id: situation
+    attributes:
+      label: What's the situation in your home?｜你們家遇到什麼情況？
+      description: A real example with numbers helps the most.｜有數字的實際例子最有幫助
+    validations:
+      required: true
+  - type: textarea
+    id: idea
+    attributes:
+      label: What would work better?｜怎樣會比較好？

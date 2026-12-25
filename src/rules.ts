@@ -425,5 +425,3 @@ export async function purgePresence(db: Db, h: House, now: number, keepDays = 7)
   h.presence_purged_before = cutoff;
   return { deleted: rs[1].meta.changes ?? 0, purged_before: cutoff };
 }
-
-// 月結算、轉帳、退租：0005 起改成每天的帳（books.ts、people.ts）

@@ -1,0 +1,35 @@
+# Push a tag like v1.0.0: run the tests, build the Raspberry Pi image, and prepare a draft release to check and publish by hand.
+name: Release
+on:
+  push:
+    tags: ["v*.*.*"]
+permissions:
+  contents: read
+
+jobs:
+  test:
+    uses: ./.github/workflows/test.yml
+
+  release:
+    needs: test
+    if: github.repository == 'yan4859/roommate-rent'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 60
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - name: Check that the tag matches the version
+        run: test "v$(jq -r .version package.json)" = "$GITHUB_REF_NAME"
+      - name: Build the Raspberry Pi image
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -yq jq xz-utils parted e2fsprogs
+          sudo ./selfhost/pi-image/build.sh "$GITHUB_REF_NAME" out
+      - name: Prepare a draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          v="${GITHUB_REF_NAME#v}"
+          awk -v v="## $v" '$0 == v {on = 1; next} /^## / {on = 0} on' CHANGELOG.md > notes.md
+          gh release create "$GITHUB_REF_NAME" --draft --verify-tag --title "$GITHUB_REF_NAME" --notes-file notes.md out/*

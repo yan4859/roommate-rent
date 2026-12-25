@@ -444,6 +444,12 @@ async function testTrialAndLimits() {
   const tok = (await api("POST", "/api/houses", { ...NEW_HOUSE, name: "很久沒用" }, NOW - 70 * 86400, "5.5.5.5")).data.token;
   const keep = (await api("POST", "/api/houses", { ...NEW_HOUSE, name: "常常用" }, NOW - 70 * 86400, "5.5.5.5")).data.token;
   await api("GET", `/api/h/${keep}/overview`, undefined, NOW - 5 * 86400);
+  {   // 國外的家照自己的時區換日：台灣 12/22 早上 = 紐約 12/21 晚上
+    const t = epoch(TZ, 2026, 12, 22, 9);
+    const us = (await api("POST", "/api/houses", { ...NEW_HOUSE, name: "NY", tz: "America/New_York" }, t, "5.5.5.6")).data.token;
+    const o = (await api("GET", `/api/h/${us}/overview`, undefined, t)).data;
+    check(`時區照建立的人的手機：紐約的家今天是 ${o.today}`, o.today === "2026-12-21");
+  }
   await cron(trialEnv, NOW);
   check("70 天沒人打開的家被刪掉，5 天前用過的留著",
     (await api("GET", `/api/h/${tok}/overview`)).status === 404 && (await api("GET", `/api/h/${keep}/overview`)).status === 200);
@@ -1303,6 +1309,12 @@ async function testPhotosOff() {
   void A;
 }
 
+function testVersion() {
+  const read = (p: string) => readFileSync(new URL(p, import.meta.url).pathname, "utf8");
+  const v = JSON.parse(read("../package.json")).version;
+  check(`網頁上的版本號跟 package.json 一樣（${v}），更新紀錄也有這一版`, read("../public/app.js").includes(`const VERSION = "${v}"`) && read("../CHANGELOG.md").includes(`## ${v}`));
+}
+
 async function testOldExports() {
   console.log("二十六、以前每一版的匯出檔都讀得進來，帳一元不差");
   const dir = new URL("./fixtures/", import.meta.url).pathname;
@@ -1314,6 +1326,10 @@ async function testOldExports() {
     const o = await overview(im.data.token, now);
     const got = Object.fromEntries(o.books.bills.map((b: any) => [o.members.find((m: any) => m.member_id === b.member_id).name, b.total]));
     check(`${f}：帳單 ${JSON.stringify(got)}、基金 ${o.books.fund}`, im.status === 201 && o.books.fund === expect.fund && Object.keys(expect.bills).every((n) => got[n] === expect.bills[n]));
+    const ex = await (await handle(new Request(`https://test.local/api/h/${im.data.token}/export`), env, now)).json() as any;
+    const v = await db.first<{ n: number }>(`SELECT COUNT(*) AS n FROM mess_vote v JOIN mess m ON m.mess_id = v.mess_id JOIN house h ON h.house_id = m.house_id WHERE h.token = ?`, im.data.token);
+    check(`${f}：匯出檔看不到誰投了什麼（資料庫裡有 ${v!.n} 票）、也看不到別人的報價`, v!.n > 0
+      && ["chore_rating", "job_vote", "mess_vote", "mess_clear"].every((t) => ex[t].length === 0) && ex.job_offer.length > 0 && ex.job_offer.every((x: any) => x.quote === null));
     const n = await overview(im.data.token, now + 40 * 86400);
     check(`${f}：匯入後過了一期，照常結算、開出下一期的帳單`, n.books.history.length === o.books.history.length + 1 && n.books.bills.length === o.books.bills.length);
   }
@@ -1397,6 +1413,7 @@ try {
   await testPhotosOff();
   await testDemo();
   await testOldExports();
+  testVersion();
   console.log(`\n全部通過（${passed} 項）`);
 } finally {
   await mf?.dispose();

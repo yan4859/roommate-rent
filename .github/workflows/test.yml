@@ -1,0 +1,52 @@
+# Runs on every push and pull request. Skipped in copies made by the "Deploy to Cloudflare" button.
+name: Test
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_call:
+permissions:
+  contents: read
+
+jobs:
+  test:
+    if: github.repository == 'yan4859/roommate-rent'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Types and units
+            run: npm run typecheck && node test/ledger.ts && node test/trade.ts && npx wrangler deploy --dry-run
+          - name: Rules on Cloudflare D1
+            run: node test/run.ts
+          - name: Rules on self-hosted SQLite
+            run: BACKEND=node node test/run.ts
+          - name: Random homes, one year each
+            run: node test/year.ts 30 $GITHUB_RUN_ID
+    name: ${{ matrix.name }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - run: ${{ matrix.run }}
+
+  install:
+    if: github.repository == 'yan4859/roommate-rent'
+    name: Install on a clean Linux machine
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install, then install again as an update
+        run: |
+          sudo ./selfhost/install-linux.sh
+          curl -fsS http://127.0.0.1:8787/ | grep -q og:title
+          code=$(curl -fsS -X POST -H 'content-type: application/json' -d '{"lang":"en"}' http://127.0.0.1:8787/api/demo | jq -r .token)
+          sudo RR_LANG=zh ./selfhost/install-linux.sh
+          curl -fsS "http://127.0.0.1:8787/api/h/$code/overview" | jq -e '.again or (.members | length == 4)'
+          sudo ls /var/lib/roommate-rent/backups | grep -q sqlite

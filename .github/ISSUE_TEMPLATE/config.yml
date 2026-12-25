@@ -1,0 +1,5 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Security problem｜資安問題
+    url: https://github.com/yan4859/roommate-rent/security/advisories/new
+    about: Report it privately, not in a public issue.｜請私下回報，不要發公開的 issue

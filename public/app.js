@@ -3,6 +3,7 @@
 //   /h/<代碼>    一個家：家事、進出、確認、結算、相簿、設定；還沒登入的人可以看、可以申請加入
 //
 // 兩組代碼：家的代碼在網址裡（拿到就能看）；個人代碼存在這台手機（要登記、確認、同意事情都會帶著）。
+const VERSION = "1.0.0";   // 發行時跟 package.json 一起改
 const REPO_URL = "https://github.com/yan4859/roommate-rent";
 
 const $ = (s, el = document) => el.querySelector(s);
@@ -166,7 +167,6 @@ async function renderLanding() {
   document.title = t("landingTitle");
   const el = $("#landing");
   el.hidden = false;
-  const thisMonth = new Date().toLocaleDateString("sv-SE", { timeZone: "Asia/Taipei" }).slice(0, 7);
   const recent = myHouses();
   el.innerHTML = `
   <div class="landing">
@@ -206,8 +206,6 @@ async function renderLanding() {
       <div class="form-row">
         <label class="grow">${t("houseName")}<input type="text" name="name" maxlength="50" placeholder="${t("houseNamePh")}" required></label>
         <label>${t("totalRent")}<input type="number" name="total_rent" min="1" step="1" placeholder="${t("totalRentPh")}" required></label>
-        <label>${t("startMonth")}<select name="start_month">${[-2, -1, 0, 1, 2].map((k) => addMonths(thisMonth + "-01", k)).map((m) =>
-          `<option value="${m.slice(0, 7)}" ${m.slice(0, 7) === thisMonth ? "selected" : ""}>${ym(m)}</option>`).join("")}</select></label>
       </div>
       <div class="form-row" style="margin-top:10px">
         <label class="grow">${t("meName")}<input type="text" name="me" maxlength="30" placeholder="${t("meNamePh")}" required></label>
@@ -231,7 +229,7 @@ async function renderLanding() {
     </div>
 
     <footer class="foot muted small">
-      ${t("foot", `<a href="${REPO_URL}" target="_blank" rel="noopener">${REPO_URL.replace("https://", "")}</a>`)}
+      ${t("foot", `<a href="${REPO_URL}" target="_blank" rel="noopener">${REPO_URL.replace("https://", "")}</a>`)} v${VERSION}
     </footer>
   </div>`;
 
@@ -295,8 +293,8 @@ async function renderLanding() {
     btn.disabled = true;
     try {
       const r = await post("/api/houses", {
-        name: f.name.value.trim(), total_rent: Number(f.total_rent.value), start_month: f.start_month.value, me: f.me.value.trim(),
-        rooms, commons: [], lang: LANG,
+        name: f.name.value.trim(), total_rent: Number(f.total_rent.value), me: f.me.value.trim(),
+        rooms, commons: [], lang: LANG, tz: Intl.DateTimeFormat().resolvedOptions().timeZone,
         default_chores: f.defaults.checked, default_treats: f.defaults.checked,
       });
       rememberHouse(r.token, f.name.value.trim());

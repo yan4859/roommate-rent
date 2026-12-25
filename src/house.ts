@@ -382,7 +382,11 @@ const TABLES: { t: string; where: (hid: number) => string; id?: string }[] = [
   { t: "leave_note", where: (h) => `member_id IN ${memberOf(h)}`, id: "note_id" },
 ];
 
-export const EXPORT_VERSION = 5;   // 5：一起做的人、看到的時間（0008）
+export const EXPORT_VERSION = 5;   // 5：一起做的人、看到的時間
+
+// 匿名的東西不放進匯出檔：拿到連結的人都能匯出，放進去就看得到誰評了幾分、投了什麼。
+// 已經有結果的不受影響（結果另外存）；還沒結束的，匯入後重新評、重新投。
+const ANONYMOUS = new Set(["chore_rating", "job_vote", "mess_vote", "mess_clear"]);
 
 export async function exportHouse(db: Db, h: House, now: number) {
   const out: Record<string, any> = {
@@ -394,7 +398,8 @@ export async function exportHouse(db: Db, h: House, now: number) {
              owner_member: (await db.first<{ o: number | null }>(`SELECT owner_id AS o FROM house WHERE house_id = ?`, h.house_id))!.o },
   };
   for (const { t, where } of TABLES) {
-    const rows = await db.all(`SELECT * FROM ${t} WHERE ${where(h.house_id)}`);
+    const rows = ANONYMOUS.has(t) ? [] : await db.all(`SELECT * FROM ${t} WHERE ${where(h.house_id)}`);
+    if (t === "job_offer") for (const r of rows as any[]) r.quote = null;            // 適應期的報價只有本人看得到
     if (t === "presence_daily") for (const r of rows as any[]) delete r.common_sec;   // 計算欄位，匯入時自動算
     if (t === "member") for (const r of rows as any[]) delete r.code_hash;            // 代碼不跟著匯出檔走
     out[t] = rows;
